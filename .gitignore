@@ -1,5 +1,5 @@
 Program/
 .vscode/
 
-*.iso
+old/os.iso
 *.img
