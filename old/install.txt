@@ -1,0 +1,4 @@
+sudo apt update
+sudo apt install -y nasm gcc-multilib qemu-system-i386 build-essential mtools
+sudo apt install gcc-multilib
+sudo apt install grub-pc-bin xorriso

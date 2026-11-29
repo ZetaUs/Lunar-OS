@@ -1,0 +1,17 @@
+xorriso 1.5.6 : RockRidge filesystem manipulator, libburnia project.
+
+Drive current: -outdev 'stdio:os.iso'
+Media current: stdio file, overwriteable
+Media status : is blank
+Media summary: 0 sessions, 0 data blocks, 0 data, 31.5g free
+Added to ISO image: directory '/'='/tmp/grub.L7MekL'
+xorriso : UPDATE :     317 files added in 1 seconds
+Added to ISO image: directory '/'='/mnt/hgfs/Share/Code/OS/old/iso'
+xorriso : UPDATE :     321 files added in 1 seconds
+xorriso : NOTE : Copying to System Area: 512 bytes from file '/usr/lib/grub/i386-pc/boot_hybrid.img'
+xorriso : UPDATE :  2.31% done
+xorriso : UPDATE :  75.61% done
+ISO image produced: 2772 sectors
+Written to medium : 2772 sectors at LBA 0
+Writing to 'stdio:os.iso' completed successfully.
+

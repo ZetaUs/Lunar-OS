@@ -1,0 +1,2333 @@
+/* =============================================================================
+ * Lunar 系统 —— 64 位内核主文件
+ * -----------------------------------------------------------------------------
+ * 环境：Multiboot2 + x86-64 长模式 + freestanding（不依赖任何 libc / 系统头文件）
+ *
+ * 本文件内容：
+ *   1. 手写基础类型（uint8_t / uint16_t / uint32_t / uint64_t / size_t）
+ *   2. Multiboot2 信息结构解析（重点解析 type = 8 帧缓冲标签）
+ *   3. 绘图 API：put_pixel / fill_rect / 水平线 / 垂直线 / 圆角矩形
+ *   4. 8×16 ASCII 位图字体（硬编码在源码数组中）与文本渲染
+ *   5. 仿 Windows 11 风格的启动加载界面（深色渐变 + 徽标 + 进度条）
+ *
+ * 注意：本内核不调用任何 BIOS 中断，鼠标与键盘都靠轮询 8042 控制器直接读取，
+ *       所有像素由 CPU 直接写入 GRUB 预先设置好的线性帧缓冲。
+ * ============================================================================= */
+
+/* -----------------------------------------------------------------------------
+ * 1. 基础类型（手工定义，完全不包含系统头文件）
+ * -------------------------------------------------------------------------- */
+typedef unsigned char       uint8_t;    /* 1 字节无符号 */
+typedef unsigned short      uint16_t;   /* 2 字节无符号 */
+typedef unsigned int        uint32_t;   /* 4 字节无符号 */
+typedef unsigned long long  uint64_t;   /* 8 字节无符号 */
+typedef signed long long    int64_t;    /* 8 字节有符号（颜色渐变插值需要） */
+typedef unsigned long long  size_t;     /* 8 字节，用于长度/偏移 */
+
+/* -----------------------------------------------------------------------------
+ * 2. 端口 I/O 与串口调试输出
+ *    串口仅用于调试打印（QEMU 加 -serial stdio 可看到），不影响图形界面。
+ * -------------------------------------------------------------------------- */
+static inline void outb(uint16_t port, uint8_t value)
+{
+    __asm__ __volatile__("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint8_t inb(uint16_t port)
+{
+    uint8_t value;
+    __asm__ __volatile__("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+/* 初始化 COM1 串口：115200 8N1 */
+static void serial_init(void)
+{
+    outb(0x3F8 + 1, 0x00);      /* 关闭串口中断 */
+    outb(0x3F8 + 3, 0x80);      /* 打开 DLAB，允许设置波特率 */
+    outb(0x3F8 + 0, 0x01);      /* 除数低字节 = 1 -> 115200 */
+    outb(0x3F8 + 1, 0x00);      /* 除数高字节 = 0 */
+    outb(0x3F8 + 3, 0x03);      /* 8 位数据、无校验、1 位停止位 */
+    outb(0x3F8 + 2, 0xC7);      /* 使能 FIFO、清空缓冲 */
+    outb(0x3F8 + 4, 0x0B);      /* 使能 DTR / RTS / OUT2 */
+}
+
+/* 串口输出开关
+ *   宿主机预览程序（_preview/sim.c）会把本文件直接 include 进来，
+ *   此时 inb/outb 这类特权指令在用户态执行会触发非法指令异常，
+ *   因此预览环境把该开关置 0，让所有调试输出变成空操作。
+ *   内核本体不定义 LUNAR_HOST_PREVIEW，开关恒为 1，行为不变。 */
+#ifndef LUNAR_HOST_PREVIEW
+#define LUNAR_SERIAL_ENABLED 1
+#else
+#define LUNAR_SERIAL_ENABLED 0
+#endif
+
+/* 等待串口发送缓冲空 */
+static void serial_wait(void)
+{
+    if (!LUNAR_SERIAL_ENABLED) {
+        return;
+    }
+    while ((inb(0x3F8 + 5) & 0x20) == 0) {
+    }
+}
+
+static void serial_putc(char c)
+{
+    if (!LUNAR_SERIAL_ENABLED) {
+        return;
+    }
+    serial_wait();
+    outb(0x3F8, (uint8_t)c);
+}
+
+static void serial_puts(const char *s)
+{
+    while (*s) {
+        serial_putc(*s++);
+    }
+}
+
+/* 打印十进制无符号整数（调试用） */
+static void serial_putu(uint64_t value)
+{
+    char buf[24];
+    int  i = 0;
+
+    if (value == 0) {
+        serial_putc('0');
+        return;
+    }
+    while (value > 0 && i < 24) {
+        buf[i++] = (char)('0' + (value % 10));
+        value /= 10;
+    }
+    while (i > 0) {
+        serial_putc(buf[--i]);
+    }
+}
+
+/* -----------------------------------------------------------------------------
+ * 2.1 PIT 延时（可编程间隔定时器，通道 0）
+ *     PIT 输入频率固定为 1.193182 MHz，计数器每个时钟周期减 1。
+ *     这里不安装中断，只读计数器当前值算经过的时间，供加载圈动画控制帧间隔。
+ *     内核全程没有开中断，所以不能用「定时中断 + 计数器」的方式驱动动画。
+ * -------------------------------------------------------------------------- */
+#define PIT_HZ  1193182u
+
+/* 锁存并读取通道 0 当前计数值（递减） */
+static uint16_t pit_read(void)
+{
+    uint16_t lo;
+    uint16_t hi;
+
+    outb(0x43, 0x00);           /* 通道 0 + 锁存命令：把当前计数锁进内部寄存器 */
+    lo = inb(0x40);
+    hi = inb(0x40);
+    return (uint16_t)((hi << 8) | lo);
+}
+
+/* 忙等指定毫秒数
+ *   计数器递减，因此「上次值 - 本次值」的无符号 16 位差就是经过的计数，
+ *   跨过 65536 回绕也成立。分多次累加，所以等待时长不受 55ms 回绕周期限制。
+ */
+static void pit_wait_ms(int ms)
+{
+    uint32_t need;
+    uint16_t prev;
+
+    if (ms <= 0) {
+        return;
+    }
+    need = (uint32_t)((uint64_t)ms * PIT_HZ / 1000u);
+    prev = pit_read();
+
+    while (need > 0) {
+        uint16_t now  = pit_read();
+        uint32_t diff = (uint32_t)(uint16_t)(prev - now);
+
+        if (diff == 0) {
+            continue;
+        }
+        if (diff > need) {
+            diff = need;
+        }
+        need -= diff;
+        prev  = now;
+    }
+}
+
+/* -----------------------------------------------------------------------------
+ * 3. Multiboot2 信息结构
+ *    信息结构 = 固定 8 字节头 + 若干标签（每个标签 8 字节对齐）+ 结束标签
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    uint32_t type;              /* 标签类型 */
+    uint32_t size;              /* 标签总大小（含头） */
+} mb2_tag;
+
+typedef struct {
+    uint32_t type;              /* 类型 = 8（帧缓冲信息） */
+    uint32_t size;              /* 大小 = 32 */
+    uint64_t framebuffer_addr;  /* 帧缓冲物理地址（线性帧缓冲） */
+    uint32_t framebuffer_pitch; /* 每行字节数（pitch） */
+    uint32_t framebuffer_width; /* 像素宽度 */
+    uint32_t framebuffer_height;/* 像素高度 */
+    uint8_t  framebuffer_bpp;   /* 每像素位数（本系统要求 32） */
+    uint8_t  framebuffer_type;  /* 0 = 索引色, 1 = RGB 直接色, 2 = EGA 文本 */
+    uint16_t reserved;
+} mb2_tag_framebuffer;
+
+typedef struct {
+    uint32_t total_size;        /* 整个信息结构的总字节数 */
+    uint32_t reserved;
+    /* 其后紧跟标签列表 */
+} mb2_info;
+
+/* -----------------------------------------------------------------------------
+ * 4. 帧缓冲全局状态
+ * -------------------------------------------------------------------------- */
+static uint32_t *g_fb;          /* 帧缓冲基址（恒等映射，可直接解引用） */
+static int       g_width;       /* 屏幕宽度（像素） */
+static int       g_height;      /* 屏幕高度（像素） */
+static int       g_pitch;       /* 每行像素数（= pitch 字节 / 4） */
+static int       g_bpp;         /* 每像素位数（帧缓冲标签原样记录，仅用于显示） */
+
+/* -----------------------------------------------------------------------------
+ * 5. 颜色工具
+ *    帧缓冲为 32 位 BGRA：内存低字节 = B、其次 G、其次 R、最高字节忽略（X）
+ *    这里统一用 0x00RRGGBB 形式表示颜色，写入时内存布局自动变为 B,G,R,X
+ * -------------------------------------------------------------------------- */
+#define RGB(r, g, b) ((uint32_t)(((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b)))
+
+/* 常用配色（深色启动画面 + 金色品牌色，整体取自 logo 的黄绿-金-橙渐变） */
+#define COLOR_TEXT          RGB(236, 238, 244)   /* 主文本亮白 */
+#define COLOR_TEXT_DIM      RGB(150, 156, 170)   /* 次要文本中灰 */
+#define COLOR_TEXT_LIGHT    RGB(255, 255, 255)   /* 纯白（大标题） */
+#define COLOR_TEXT_MUTE     RGB(96, 102, 118)    /* 页脚极弱灰 */
+#define COLOR_BRAND         RGB(0xC8, 0xD6, 0x09) /* 品牌主色：logo 顶部黄绿 */
+#define COLOR_BRAND_WARM    RGB(0xD5, 0xAD, 0x08) /* 品牌暖色：logo 底部橙金 */
+#define COLOR_GLOW          RGB(0xCC, 0xC4, 0x12) /* 光晕色（低透明度叠加） */
+#define COLOR_TRACK         RGB(32, 36, 50)       /* 进度条底槽 */
+#define COLOR_DANGER        RGB(0xE8, 0x5C, 0x5C) /* 错误提示红 */
+
+/* -----------------------------------------------------------------------------
+ * 6. 整数平方根（圆角矩形计算圆内偏移时需要，避免引入浮点与数学库）
+ * -------------------------------------------------------------------------- */
+static uint32_t isqrt(uint32_t value)
+{
+    uint32_t root = 0;
+    uint32_t bit  = 1u << 30;
+
+    while (bit > value) {
+        bit >>= 2;
+    }
+    while (bit != 0) {
+        if (value >= root + bit) {
+            value -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return root;
+}
+
+/* -----------------------------------------------------------------------------
+ * 7. 基础绘图 API
+ * -------------------------------------------------------------------------- */
+
+/* 7.1 画点：越界自动裁剪 */
+void put_pixel(int x, int y, uint32_t color)
+{
+    if (x < 0 || y < 0 || x >= g_width || y >= g_height) {
+        return;
+    }
+    g_fb[(size_t)y * (size_t)g_pitch + (size_t)x] = color;
+}
+
+/* 7.2 带透明度的画点：把 color 按 alpha(0~255) 混合到已有像素上 */
+void blend_pixel(int x, int y, uint32_t color, uint32_t alpha)
+{
+    uint32_t dst;
+    uint32_t dr, dg, db;
+    uint32_t sr, sg, sb;
+    uint32_t r, g, b;
+
+    if (alpha == 0) {
+        return;
+    }
+    if (alpha >= 255) {
+        put_pixel(x, y, color);
+        return;
+    }
+    if (x < 0 || y < 0 || x >= g_width || y >= g_height) {
+        return;
+    }
+
+    dst = g_fb[(size_t)y * (size_t)g_pitch + (size_t)x];
+    dr  = (dst >> 16) & 0xFF;
+    dg  = (dst >> 8) & 0xFF;
+    db  = dst & 0xFF;
+    sr  = (color >> 16) & 0xFF;
+    sg  = (color >> 8) & 0xFF;
+    sb  = color & 0xFF;
+
+    r = (sr * alpha + dr * (255 - alpha)) / 255;
+    g = (sg * alpha + dg * (255 - alpha)) / 255;
+    b = (sb * alpha + db * (255 - alpha)) / 255;
+
+    g_fb[(size_t)y * (size_t)g_pitch + (size_t)x] = RGB(r, g, b);
+}
+
+/* 7.3 填充矩形：带裁剪的快速逐行写入 */
+void fill_rect(int x, int y, int w, int h, uint32_t color)
+{
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    int py;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_width)  x1 = g_width;
+    if (y1 > g_height) y1 = g_height;
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+
+    for (py = y0; py < y1; py++) {
+        uint32_t *row = g_fb + (size_t)py * (size_t)g_pitch + (size_t)x0;
+        int       px;
+        for (px = x0; px < x1; px++) {
+            *row++ = color;
+        }
+    }
+}
+
+/* 7.4 填充半透明矩形（用于阴影、亚克力质感任务栏） */
+void fill_rect_alpha(int x, int y, int w, int h, uint32_t color, uint32_t alpha)
+{
+    int px, py;
+
+    if (alpha >= 255) {
+        fill_rect(x, y, w, h, color);
+        return;
+    }
+    for (py = y; py < y + h; py++) {
+        for (px = x; px < x + w; px++) {
+            blend_pixel(px, py, color, alpha);
+        }
+    }
+}
+
+/* 7.5 水平线 */
+void draw_hline(int x, int y, int w, uint32_t color)
+{
+    fill_rect(x, y, w, 1, color);
+}
+
+/* 7.6 垂直线 */
+void draw_vline(int x, int y, int h, uint32_t color)
+{
+    fill_rect(x, y, 1, h, color);
+}
+
+/* 7.7 圆角矩形单行跨度
+ *     对高 h、圆角 radius 的矩形，算出第 j 行有效像素的起始内缩 ox 与宽度 ow。
+ *
+ *     算法要点：把像素坐标放大 2 倍做整数运算（圆心落在像素格边界上），
+ *     用 a*a + b*b <= 4*r*r 判断是否在圆内，全程无浮点、无开方舍入误差，
+ *     因此圆角边缘比 isqrt 版本更平滑。
+ *
+ *       j < r        ：上方圆角区，b = 2*j + 1 - 2*r
+ *       j >= h - r   ：下方圆角区，b = 2*(j - (h - r)) + 1
+ *       其余          ：直边区，不缩进
+ *
+ *     返回 0 表示该行完全在圆角之外（无有效像素），调用者应跳过。
+ */
+static int round_span(int j, int w, int h, int r, int *ox, int *ow)
+{
+    int inset = 0;
+    int b;
+    int rr;
+    int lo;
+
+    if (r < 1) {
+        *ox = 0;
+        *ow = w;
+        return 1;
+    }
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    if (r < 1) {
+        *ox = 0;
+        *ow = w;
+        return 1;
+    }
+
+    if (j < r || j >= h - r) {
+        b = (j < r) ? (2 * j + 1 - 2 * r) : (2 * (j - (h - r)) + 1);
+        rr = 4 * r * r - b * b;
+        if (rr < 0) {
+            return 0;
+        }
+
+        /* 从左端逐列试探，找到第一个落在圆内的列 */
+        lo = 0;
+        while (lo < r) {
+            int a = 2 * lo + 1 - 2 * r;
+            if (a * a <= rr) {
+                break;
+            }
+            lo++;
+        }
+        inset = lo;
+    }
+
+    if (inset >= w) {
+        return 0;
+    }
+    *ox = inset;
+    *ow = w - 2 * inset;
+    return 1;
+}
+
+/* 7.8 圆角矩形填充
+ *     逐行取该行有效跨度，整段水平填充，即可得到平滑圆角。
+ */
+void fill_round_rect(int x, int y, int w, int h, int radius, uint32_t color)
+{
+    int j;
+
+    if (radius <= 0) {
+        fill_rect(x, y, w, h, color);
+        return;
+    }
+
+    for (j = 0; j < h; j++) {
+        int ox;
+        int ow;
+
+        if (!round_span(j, w, h, radius, &ox, &ow)) {
+            continue;
+        }
+        fill_rect(x + ox, y + j, ow, 1, color);
+    }
+}
+
+/* 7.9 半透明圆角矩形填充（阴影） */
+void fill_round_rect_alpha(int x, int y, int w, int h, int radius, uint32_t color, uint32_t alpha)
+{
+    int j;
+
+    if (radius <= 0) {
+        fill_rect_alpha(x, y, w, h, color, alpha);
+        return;
+    }
+
+    for (j = 0; j < h; j++) {
+        int ox;
+        int ow;
+
+        if (!round_span(j, w, h, radius, &ox, &ow)) {
+            continue;
+        }
+        fill_rect_alpha(x + ox, y + j, ow, 1, color, alpha);
+    }
+}
+
+/* 7.10 圆角矩形描边（支持任意厚度，不填充内部）
+ *      做法：每行同时算出「外轮廓」与「内轮廓（整体内缩 t 像素）」的跨度，
+ *      两者之差就是该行左右两条边框的宽度。
+ *
+ *      首行/末行外轮廓宽度为 0 时，说明整行都属于边框，直接整行填满。
+ *      内轮廓宽度 <= 0 的极端情况（矩形太薄）也退化为整行填满。
+ */
+void draw_round_rect_thick(int x, int y, int w, int h, int radius,
+                           int thickness, uint32_t color)
+{
+    int j;
+    int iw;
+    int ih;
+    int ir;
+
+    if (thickness < 1) {
+        thickness = 1;
+    }
+    if (radius <= 0) {
+        /* 直角矩形：四条边直接画 */
+        fill_rect(x, y, w, thickness, color);
+        fill_rect(x, y + h - thickness, w, thickness, color);
+        fill_rect(x, y, thickness, h, color);
+        fill_rect(x + w - thickness, y, thickness, h, color);
+        return;
+    }
+    if (w < 2 * thickness || h < 2 * thickness) {
+        fill_rect(x, y, w, h, color);
+        return;
+    }
+
+    iw = w - 2 * thickness;
+    ih = h - 2 * thickness;
+    ir = radius - thickness;
+    if (ir < 0) {
+        ir = 0;
+    }
+
+    for (j = 0; j < h; j++) {
+        int ox;
+        int ow;
+
+        if (!round_span(j, w, h, radius, &ox, &ow)) {
+            continue;
+        }
+
+        /* 只有处于内矩形纵向范围内，才可能「挖空」中间 */
+        if (iw > 0 && ih > 0 && j >= thickness && j < h - thickness) {
+            int ix;
+            int iwv;
+
+            if (round_span(j - thickness, iw, ih, ir, &ix, &iwv)) {
+                int left  = thickness + ix - ox;
+                int right = ox + ow - thickness - ix - iwv;
+
+                if (left > 0 && right > 0) {
+                    fill_rect(x + ox, y + j, left, 1, color);
+                    fill_rect(x + ox + ow - right, y + j, right, 1, color);
+                    continue;
+                }
+            }
+        }
+
+        fill_rect(x + ox, y + j, ow, 1, color);
+    }
+}
+
+/* 7.11 圆角矩形描边（1 像素，兼容旧调用） */
+void draw_round_rect(int x, int y, int w, int h, int radius, uint32_t color)
+{
+    draw_round_rect_thick(x, y, w, h, radius, 1, color);
+}
+
+/* -----------------------------------------------------------------------------
+ * 8. 8×16 ASCII 位图字体
+ *    数据来源：经典 ASC16 点阵字体，共 95 个可打印字符（0x20 ~ 0x7E），
+ *    每个字符 16 字节，每字节代表一行 8 个像素，最高位在左。
+ *    全部硬编码在源码中，不依赖任何外部资源。
+ * -------------------------------------------------------------------------- */
+static const uint8_t g_font8x16[95 * 16] = {
+    /* 0x20 space */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x21 !     */ 0x00, 0x00, 0x18, 0x3C, 0x3C, 0x3C, 0x18, 0x18,
+                                0x18, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00,
+    /* 0x22 "     */ 0x00, 0x66, 0x66, 0x66, 0x24, 0x00, 0x00, 0x00,
+                                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x23 #     */ 0x00, 0x00, 0x00, 0x6C, 0x6C, 0xFE, 0x6C, 0x6C,
+                                0x6C, 0xFE, 0x6C, 0x6C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x24 $     */ 0x18, 0x18, 0x7C, 0xC6, 0xC2, 0xC0, 0x7C, 0x06,
+                                0x06, 0x86, 0xC6, 0x7C, 0x18, 0x18, 0x00, 0x00,
+    /* 0x25 %     */ 0x00, 0x00, 0x00, 0x00, 0xC2, 0xC6, 0x0C, 0x18,
+                                0x30, 0x60, 0xC6, 0x86, 0x00, 0x00, 0x00, 0x00,
+    /* 0x26 &     */ 0x00, 0x00, 0x38, 0x6C, 0x6C, 0x38, 0x76, 0xDC,
+                                0xCC, 0xCC, 0xCC, 0x76, 0x00, 0x00, 0x00, 0x00,
+    /* 0x27 '     */ 0x00, 0x30, 0x30, 0x30, 0x60, 0x00, 0x00, 0x00,
+                                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x28 (     */ 0x00, 0x00, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x30,
+                                0x30, 0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x29 )     */ 0x00, 0x00, 0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x0C,
+                                0x0C, 0x0C, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00,
+    /* 0x2A *     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x3C, 0xFF,
+                                0x3C, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x2B +     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x7E,
+                                0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x2C ,     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                0x00, 0x18, 0x18, 0x18, 0x30, 0x00, 0x00, 0x00,
+    /* 0x2D -     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE,
+                                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x2E .     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00,
+    /* 0x2F /     */ 0x00, 0x00, 0x00, 0x00, 0x02, 0x06, 0x0C, 0x18,
+                                0x30, 0x60, 0xC0, 0x80, 0x00, 0x00, 0x00, 0x00,
+    /* 0x30 0     */ 0x00, 0x00, 0x38, 0x6C, 0xC6, 0xC6, 0xD6, 0xD6,
+                                0xC6, 0xC6, 0x6C, 0x38, 0x00, 0x00, 0x00, 0x00,
+    /* 0x31 1     */ 0x00, 0x00, 0x18, 0x38, 0x78, 0x18, 0x18, 0x18,
+                                0x18, 0x18, 0x18, 0x7E, 0x00, 0x00, 0x00, 0x00,
+    /* 0x32 2     */ 0x00, 0x00, 0x7C, 0xC6, 0x06, 0x0C, 0x18, 0x30,
+                                0x60, 0xC0, 0xC6, 0xFE, 0x00, 0x00, 0x00, 0x00,
+    /* 0x33 3     */ 0x00, 0x00, 0x7C, 0xC6, 0x06, 0x06, 0x3C, 0x06,
+                                0x06, 0x06, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x34 4     */ 0x00, 0x00, 0x0C, 0x1C, 0x3C, 0x6C, 0xCC, 0xFE,
+                                0x0C, 0x0C, 0x0C, 0x1E, 0x00, 0x00, 0x00, 0x00,
+    /* 0x35 5     */ 0x00, 0x00, 0xFE, 0xC0, 0xC0, 0xC0, 0xFC, 0x06,
+                                0x06, 0x06, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x36 6     */ 0x00, 0x00, 0x38, 0x60, 0xC0, 0xC0, 0xFC, 0xC6,
+                                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x37 7     */ 0x00, 0x00, 0xFE, 0xC6, 0x06, 0x06, 0x0C, 0x18,
+                                0x30, 0x30, 0x30, 0x30, 0x00, 0x00, 0x00, 0x00,
+    /* 0x38 8     */ 0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0x7C, 0xC6,
+                                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x39 9     */ 0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0x7E, 0x06,
+                                0x06, 0x06, 0x0C, 0x78, 0x00, 0x00, 0x00, 0x00,
+    /* 0x3A :     */ 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00,
+                                0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x3B ;     */ 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00,
+                                0x00, 0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00,
+    /* 0x3C <     */ 0x00, 0x00, 0x00, 0x06, 0x0C, 0x18, 0x30, 0x60,
+                                0x30, 0x18, 0x0C, 0x06, 0x00, 0x00, 0x00, 0x00,
+    /* 0x3D =     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00,
+                                0x7E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x3E >     */ 0x00, 0x00, 0x00, 0x60, 0x30, 0x18, 0x0C, 0x06,
+                                0x0C, 0x18, 0x30, 0x60, 0x00, 0x00, 0x00, 0x00,
+    /* 0x3F ?     */ 0x00, 0x00, 0x7C, 0xC6, 0xC6, 0x0C, 0x18, 0x18,
+                                0x18, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00,
+    /* 0x40 @     */ 0x00, 0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xDE, 0xDE,
+                                0xDE, 0xDC, 0xC0, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x41 A     */ 0x00, 0x00, 0x10, 0x38, 0x6C, 0xC6, 0xC6, 0xFE,
+                                0xC6, 0xC6, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x42 B     */ 0x00, 0x00, 0xFC, 0x66, 0x66, 0x66, 0x7C, 0x66,
+                                0x66, 0x66, 0x66, 0xFC, 0x00, 0x00, 0x00, 0x00,
+    /* 0x43 C     */ 0x00, 0x00, 0x3C, 0x66, 0xC2, 0xC0, 0xC0, 0xC0,
+                                0xC0, 0xC2, 0x66, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x44 D     */ 0x00, 0x00, 0xF8, 0x6C, 0x66, 0x66, 0x66, 0x66,
+                                0x66, 0x66, 0x6C, 0xF8, 0x00, 0x00, 0x00, 0x00,
+    /* 0x45 E     */ 0x00, 0x00, 0xFE, 0x66, 0x62, 0x68, 0x78, 0x68,
+                                0x60, 0x62, 0x66, 0xFE, 0x00, 0x00, 0x00, 0x00,
+    /* 0x46 F     */ 0x00, 0x00, 0xFE, 0x66, 0x62, 0x68, 0x78, 0x68,
+                                0x60, 0x60, 0x60, 0xF0, 0x00, 0x00, 0x00, 0x00,
+    /* 0x47 G     */ 0x00, 0x00, 0x3C, 0x66, 0xC2, 0xC0, 0xC0, 0xDE,
+                                0xC6, 0xC6, 0x66, 0x3A, 0x00, 0x00, 0x00, 0x00,
+    /* 0x48 H     */ 0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0xFE, 0xC6,
+                                0xC6, 0xC6, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x49 I     */ 0x00, 0x00, 0x3C, 0x18, 0x18, 0x18, 0x18, 0x18,
+                                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x4A J     */ 0x00, 0x00, 0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C,
+                                0xCC, 0xCC, 0xCC, 0x78, 0x00, 0x00, 0x00, 0x00,
+    /* 0x4B K     */ 0x00, 0x00, 0xE6, 0x66, 0x66, 0x6C, 0x78, 0x78,
+                                0x6C, 0x66, 0x66, 0xE6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x4C L     */ 0x00, 0x00, 0xF0, 0x60, 0x60, 0x60, 0x60, 0x60,
+                                0x60, 0x62, 0x66, 0xFE, 0x00, 0x00, 0x00, 0x00,
+    /* 0x4D M     */ 0x00, 0x00, 0xC6, 0xEE, 0xFE, 0xFE, 0xD6, 0xC6,
+                                0xC6, 0xC6, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x4E N     */ 0x00, 0x00, 0xC6, 0xE6, 0xF6, 0xFE, 0xDE, 0xCE,
+                                0xC6, 0xC6, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x4F O     */ 0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
+                                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x50 P     */ 0x00, 0x00, 0xFC, 0x66, 0x66, 0x66, 0x7C, 0x60,
+                                0x60, 0x60, 0x60, 0xF0, 0x00, 0x00, 0x00, 0x00,
+    /* 0x51 Q     */ 0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
+                                0xC6, 0xD6, 0xDE, 0x7C, 0x0C, 0x0E, 0x00, 0x00,
+    /* 0x52 R     */ 0x00, 0x00, 0xFC, 0x66, 0x66, 0x66, 0x7C, 0x6C,
+                                0x66, 0x66, 0x66, 0xE6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x53 S     */ 0x00, 0x00, 0x7C, 0xC6, 0xC6, 0x60, 0x38, 0x0C,
+                                0x06, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x54 T     */ 0x00, 0x00, 0x7E, 0x7E, 0x5A, 0x18, 0x18, 0x18,
+                                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x55 U     */ 0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
+                                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x56 V     */ 0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
+                                0xC6, 0x6C, 0x38, 0x10, 0x00, 0x00, 0x00, 0x00,
+    /* 0x57 W     */ 0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0xD6, 0xD6,
+                                0xD6, 0xFE, 0xEE, 0x6C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x58 X     */ 0x00, 0x00, 0xC6, 0xC6, 0x6C, 0x7C, 0x38, 0x38,
+                                0x7C, 0x6C, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x59 Y     */ 0x00, 0x00, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18,
+                                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x5A Z     */ 0x00, 0x00, 0xFE, 0xC6, 0x86, 0x0C, 0x18, 0x30,
+                                0x60, 0xC2, 0xC6, 0xFE, 0x00, 0x00, 0x00, 0x00,
+    /* 0x5B [     */ 0x00, 0x00, 0x3C, 0x30, 0x30, 0x30, 0x30, 0x30,
+                                0x30, 0x30, 0x30, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x5C \     */ 0x00, 0x00, 0x00, 0x80, 0xC0, 0xE0, 0x70, 0x38,
+                                0x1C, 0x0E, 0x06, 0x02, 0x00, 0x00, 0x00, 0x00,
+    /* 0x5D ]     */ 0x00, 0x00, 0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C,
+                                0x0C, 0x0C, 0x0C, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x5E ^     */ 0x10, 0x38, 0x6C, 0xC6, 0x00, 0x00, 0x00, 0x00,
+                                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x5F _     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
+    /* 0x60 `     */ 0x30, 0x30, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* 0x61 a     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x0C, 0x7C,
+                                0xCC, 0xCC, 0xCC, 0x76, 0x00, 0x00, 0x00, 0x00,
+    /* 0x62 b     */ 0x00, 0x00, 0xE0, 0x60, 0x60, 0x78, 0x6C, 0x66,
+                                0x66, 0x66, 0x66, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x63 c     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0xC6, 0xC0,
+                                0xC0, 0xC0, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x64 d     */ 0x00, 0x00, 0x1C, 0x0C, 0x0C, 0x3C, 0x6C, 0xCC,
+                                0xCC, 0xCC, 0xCC, 0x76, 0x00, 0x00, 0x00, 0x00,
+    /* 0x65 e     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0xC6, 0xFE,
+                                0xC0, 0xC0, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x66 f     */ 0x00, 0x00, 0x38, 0x6C, 0x64, 0x60, 0xF0, 0x60,
+                                0x60, 0x60, 0x60, 0xF0, 0x00, 0x00, 0x00, 0x00,
+    /* 0x67 g     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x76, 0xCC, 0xCC,
+                                0xCC, 0xCC, 0xCC, 0x7C, 0x0C, 0xCC, 0x78, 0x00,
+    /* 0x68 h     */ 0x00, 0x00, 0xE0, 0x60, 0x60, 0x6C, 0x76, 0x66,
+                                0x66, 0x66, 0x66, 0xE6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x69 i     */ 0x00, 0x00, 0x18, 0x18, 0x00, 0x38, 0x18, 0x18,
+                                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x6A j     */ 0x00, 0x00, 0x06, 0x06, 0x00, 0x0E, 0x06, 0x06,
+                                0x06, 0x06, 0x06, 0x06, 0x66, 0x66, 0x3C, 0x00,
+    /* 0x6B k     */ 0x00, 0x00, 0xE0, 0x60, 0x60, 0x66, 0x6C, 0x78,
+                                0x78, 0x6C, 0x66, 0xE6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x6C l     */ 0x00, 0x00, 0x38, 0x18, 0x18, 0x18, 0x18, 0x18,
+                                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x6D m     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xEC, 0xFE, 0xD6,
+                                0xD6, 0xD6, 0xD6, 0xC6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x6E n     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xDC, 0x66, 0x66,
+                                0x66, 0x66, 0x66, 0x66, 0x00, 0x00, 0x00, 0x00,
+    /* 0x6F o     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0xC6, 0xC6,
+                                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x70 p     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xDC, 0x66, 0x66,
+                                0x66, 0x66, 0x66, 0x7C, 0x60, 0x60, 0xF0, 0x00,
+    /* 0x71 q     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x76, 0xCC, 0xCC,
+                                0xCC, 0xCC, 0xCC, 0x7C, 0x0C, 0x0C, 0x1E, 0x00,
+    /* 0x72 r     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xDC, 0x76, 0x66,
+                                0x60, 0x60, 0x60, 0xF0, 0x00, 0x00, 0x00, 0x00,
+    /* 0x73 s     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0xC6, 0x60,
+                                0x38, 0x0C, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x74 t     */ 0x00, 0x00, 0x10, 0x30, 0x30, 0xFC, 0x30, 0x30,
+                                0x30, 0x30, 0x36, 0x1C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x75 u     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC,
+                                0xCC, 0xCC, 0xCC, 0x76, 0x00, 0x00, 0x00, 0x00,
+    /* 0x76 v     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x66, 0x66,
+                                0x66, 0x66, 0x3C, 0x18, 0x00, 0x00, 0x00, 0x00,
+    /* 0x77 w     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xC6, 0xC6, 0xD6,
+                                0xD6, 0xD6, 0xFE, 0x6C, 0x00, 0x00, 0x00, 0x00,
+    /* 0x78 x     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xC6, 0x6C, 0x38,
+                                0x38, 0x38, 0x6C, 0xC6, 0x00, 0x00, 0x00, 0x00,
+    /* 0x79 y     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xC6, 0xC6, 0xC6,
+                                0xC6, 0xC6, 0xC6, 0x7E, 0x06, 0x0C, 0xF8, 0x00,
+    /* 0x7A z     */ 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE, 0xCC, 0x18,
+                                0x30, 0x60, 0xC6, 0xFE, 0x00, 0x00, 0x00, 0x00,
+    /* 0x7B {     */ 0x00, 0x00, 0x0E, 0x18, 0x18, 0x18, 0x70, 0x18,
+                                0x18, 0x18, 0x18, 0x0E, 0x00, 0x00, 0x00, 0x00,
+    /* 0x7C |     */ 0x00, 0x00, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18,
+                                0x18, 0x18, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00,
+    /* 0x7D }     */ 0x00, 0x00, 0x70, 0x18, 0x18, 0x18, 0x0E, 0x18,
+                                0x18, 0x18, 0x18, 0x70, 0x00, 0x00, 0x00, 0x00,
+    /* 0x7E ~     */ 0x00, 0x00, 0x76, 0xDC, 0x00, 0x00, 0x00, 0x00,
+                                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+/* 8.1 绘制单个字符（scale = 1 为 8×16，scale = 2 为 16×32 放大） */
+void draw_char(char c, int x, int y, uint32_t color, int scale)
+{
+    int code = (int)c;
+    const uint8_t *glyph;
+    int row, col;
+
+    if (code < 32 || code > 126) {
+        return;
+    }
+    glyph = g_font8x16 + (size_t)(code - 32) * 16;
+
+    for (row = 0; row < 16; row++) {
+        uint8_t bits = glyph[row];
+        for (col = 0; col < 8; col++) {
+            if (bits & (0x80 >> col)) {
+                if (scale <= 1) {
+                    put_pixel(x + col, y + row, color);
+                } else {
+                    fill_rect(x + col * scale, y + row * scale, scale, scale, color);
+                }
+            }
+        }
+    }
+}
+
+/* 8.2 绘制字符串，返回渲染宽度（像素） */
+int draw_string(const char *s, int x, int y, uint32_t color, int scale)
+{
+    int start = x;
+    int advance = 8 * (scale <= 0 ? 1 : scale);
+
+    while (*s) {
+        draw_char(*s, x, y, color, scale);
+        x += advance;
+        s++;
+    }
+    return x - start;
+}
+
+/* 8.3 计算字符串宽度（不绘制） */
+int string_width(const char *s, int scale)
+{
+    int n = 0;
+    int advance = 8 * (scale <= 0 ? 1 : scale);
+
+    while (*s) {
+        n += advance;
+        s++;
+    }
+    return n;
+}
+
+/* 8.4 以给定矩形中心对齐绘制字符串 */
+void draw_string_center(const char *s, int cx, int y, uint32_t color, int scale)
+{
+    int w = string_width(s, scale);
+    draw_string(s, cx - w / 2, y, color, scale);
+}
+
+/* logo 资源（由 tools/gen_logo.py 从 image/logo.png 生成，纯数据，无外部依赖） */
+#include "logo.h"
+
+/* 鼠标光标资源（由 tools/gen_cursor.py 解析 Windows 光标生成，纯数据）
+ * 含三种光标：CURSOR_ARROW（普通箭头）、CURSOR_IBEAM（输入框竖线）、
+ * CURSOR_HAND（链接/按钮手形） */
+#include "cursors.h"
+
+/* -----------------------------------------------------------------------------
+ * 9. Logo 绘制
+ *    数据来源：logo.h（由 tools/gen_logo.py 从 image/logo.png 生成）
+ *
+ *    logo 是纯垂直渐变徽标：同一行内所有不透明像素的 RGB 基本一致，颜色只随
+ *    y 变化，形状信息全部落在 alpha 通道里。因此解码不需要彩色位图，只要
+ *    「按行取代表色 + 按 alpha 游程还原该行的透明度」。
+ * -------------------------------------------------------------------------- */
+
+/* 9.1 alpha 游程解码的中间状态
+ *     g_logo_row      ：最近解码出的一整行 alpha（256 个源列）
+ *     g_logo_pos      ：游程流中「下一个待读字节对」的位置
+ *     g_logo_row_next ：g_logo_pos 之前的所有源行都已解码完毕
+ */
+static uint8_t g_logo_row[LOGO_SIZE];
+static int     g_logo_pos;
+static int     g_logo_row_next;
+static int     g_logo_row_cur = -1;   /* g_logo_row 当前缓存的是哪一行，-1 表示空 */
+
+/* 9.2 解码到第 sy 个源行，结果写入 g_logo_row
+ *     调用顺序通常是从小到大，因此只在「回头」时才需要重置游标；
+ *     中间被跳过的行也顺手解码一遍（丢弃结果），保证游标始终对齐。
+ */
+static void logo_decode_row(int sy)
+{
+    int run;
+    int alpha;
+    int x;
+
+    if (sy < g_logo_row_next) {
+        g_logo_pos      = 0;
+        g_logo_row_next = 0;
+        g_logo_row_cur  = -1;
+    }
+
+    while (g_logo_row_next <= sy) {
+        x = 0;
+        while (g_logo_pos + 1 < LOGO_ALPHA_LEN) {
+            run   = g_logo_alpha[g_logo_pos];
+            alpha = g_logo_alpha[g_logo_pos + 1];
+            g_logo_pos += 2;
+            if (run == 0) {
+                break;                          /* (0,0) = 本行结束 */
+            }
+            while (run > 0 && x < LOGO_SIZE) {
+                g_logo_row[x++] = (uint8_t)alpha;
+                run--;
+            }
+        }
+        /* 记录本行已写入 g_logo_row，供 draw_logo 判断是否需要重解码 */
+        g_logo_row_cur = g_logo_row_next;
+        g_logo_row_next++;
+    }
+}
+
+/* 9.3 在 (cx, cy) 为中心、边长 size 的方框内绘制 logo
+ *     源坐标按 oy*256/size 反算，因此放大（size > 256）与缩小（size < 256）
+ *     都使用同一套代码，且不需要额外的中间缓冲。
+ */
+static void draw_logo(int cx, int cy, int size)
+{
+    int x0 = cx - size / 2;
+    int y0 = cy - size / 2;
+    int oy;
+
+    if (size <= 0) {
+        return;
+    }
+
+    for (oy = 0; oy < size; oy++) {
+        int      sy    = oy * LOGO_SIZE / size;
+        int      py    = y0 + oy;
+        const unsigned char *c = g_logo_colors + (size_t)sy * 3;
+        uint32_t color = RGB(c[0], c[1], c[2]);
+        int      ox;
+
+        if (py < 0 || py >= g_height) {
+            continue;
+        }
+        /* 只有当 g_logo_row 缓存的行号不等于 sy 时才解码。
+         * 注意不能写成 "sy >= g_logo_row_next"：第二次调用 draw_logo
+         * （例如从加载界面切到登录界面，logo 尺寸变小）时 sy 会从头开始，
+         * 该条件不成立，就会错误地复用上一次缓存的最后一行，
+         * 导致 logo 被画成一条细长的竖条。 */
+        if (sy != g_logo_row_cur) {
+            logo_decode_row(sy);
+        }
+
+        for (ox = 0; ox < size; ox++) {
+            int      sx = ox * LOGO_SIZE / size;
+            uint32_t a  = g_logo_row[sx];
+
+            if (a == 0) {
+                continue;                       /* 完全透明，保持背景 */
+            }
+            if (a >= 255) {
+                put_pixel(x0 + ox, py, color);
+            } else {
+                blend_pixel(x0 + ox, py, color, a);
+            }
+        }
+    }
+}
+
+/* 9.4 徽标光晕
+ *     单个径向渐变：以徽标中心为圆心，alpha 从中心向外按 (r² - d²) / r² 平滑衰减，
+ *     形成柔和的光晕（而不是一圈圈可见的阶梯）。
+ *     逐行只需求出圆内左右边界，行内用平方距离判断，无需浮点与 sqrt。
+ */
+
+#define GLOW_MAX_ALPHA  30                  /* 光晕中心最大不透明度，刻意压低 */
+
+/* 9.4.1 在矩形区域内重绘光晕（供加载圈动画擦除后复原使用）
+ *       只处理落在光晕圆内的像素，因此可以把开销限制在一小块区域。
+ *       加载圈位于光晕覆盖范围内，若擦除时只铺纯背景，
+ *       就会把那块光晕抹成暗方块，所以必须用本函数一起复原。
+ */
+static void glow_rect(int x, int y, int w, int h,
+                      int gcx, int gcy, int gradius)
+{
+    uint32_t r2 = (uint32_t)(gradius * gradius);
+    int      j;
+
+    if (gradius <= 0 || w <= 0 || h <= 0) {
+        return;
+    }
+
+    for (j = 0; j < h; j++) {
+        int      py  = y + j;
+        int      dy  = py - gcy;
+        uint32_t dy2 = (uint32_t)(dy * dy);
+        int      half;
+        int      x0;
+        int      x1;
+        int      i;
+
+        if (dy2 >= r2) {
+            continue;                       /* 该行完全在光晕之外 */
+        }
+        half = (int)isqrt(r2 - dy2);
+
+        /* 取「光晕行区间」与「目标矩形」的交集，避免越界与无谓计算 */
+        x0 = gcx - half;
+        x1 = gcx + half;
+        if (x0 < x) {
+            x0 = x;
+        }
+        if (x1 > x + w - 1) {
+            x1 = x + w - 1;
+        }
+
+        for (i = x0; i <= x1; i++) {
+            int      dx = i - gcx;
+            uint32_t d2 = dy2 + (uint32_t)(dx * dx);
+            uint32_t a;
+
+            if (d2 >= r2) {
+                continue;
+            }
+            a = (uint32_t)((uint64_t)(r2 - d2) * GLOW_MAX_ALPHA / r2);
+            if (a > 0) {
+                blend_pixel(i, py, COLOR_GLOW, a);
+            }
+        }
+    }
+}
+
+/* 9.4.2 整片光晕 */
+static void draw_logo_glow(int cx, int cy, int radius)
+{
+    const uint32_t max_alpha = GLOW_MAX_ALPHA;
+    uint32_t       r2        = (uint32_t)(radius * radius);
+    int            y;
+
+    if (radius <= 0) {
+        return;
+    }
+
+    for (y = cy - radius; y <= cy + radius; y++) {
+        int      dy  = y - cy;
+        uint32_t dy2 = (uint32_t)(dy * dy);
+        int      half;
+
+        if (dy2 > r2) {
+            continue;
+        }
+        half = (int)isqrt(r2 - dy2);
+
+        {
+            int x;
+            for (x = cx - half; x <= cx + half; x++) {
+                int      dx  = x - cx;
+                uint32_t d2  = dy2 + (uint32_t)(dx * dx);
+                uint32_t a;
+
+                if (d2 >= r2) {
+                    continue;
+                }
+                a = (uint32_t)((uint64_t)(r2 - d2) * max_alpha / r2);
+                if (a > 0) {
+                    blend_pixel(x, y, COLOR_GLOW, a);
+                }
+            }
+        }
+    }
+}
+
+/* -----------------------------------------------------------------------------
+ * 10. 启动加载界面（深色渐变背景 + 小徽标 + 旋转加载圈）
+ *     静态部分只画一次；加载圈由 PIT 计时驱动逐帧重绘，循环不止。
+ * -------------------------------------------------------------------------- */
+
+/* 10.1 背景色计算
+ *      背景是纯垂直渐变，同一行所有像素同色，因此只需按 y 算一次颜色。
+ */
+static uint32_t background_color_at(int y)
+{
+    uint32_t t = (uint32_t)((uint64_t)y * 255 / (uint64_t)g_height);
+    uint32_t r = 8  + (uint32_t)((uint64_t)(20 - 8 ) * t / 255);
+    uint32_t g = 10 + (uint32_t)((uint64_t)(24 - 10) * t / 255);
+    uint32_t b = 22 + (uint32_t)((uint64_t)(42 - 22) * t / 255);
+
+    return RGB(r, g, b);
+}
+
+/* 10.1.1 整屏铺背景 */
+static void draw_background(void)
+{
+    int y;
+
+    for (y = 0; y < g_height; y++) {
+        fill_rect(0, y, g_width, 1, background_color_at(y));
+    }
+}
+
+/* 10.2 局部重绘背景
+ *      加载圈每帧要擦掉上一帧，用这个函数把那一小块按同样的渐变填回去。
+ *      比整屏重绘快得多，且因为逐行取色，不会出现色块接缝。
+ */
+static void background_rect(int x, int y, int w, int h)
+{
+    int i;
+
+    if (x < 0) {
+        w += x;
+        x = 0;
+    }
+    if (y < 0) {
+        h += y;
+        y = 0;
+    }
+    if (x + w > g_width) {
+        w = g_width - x;
+    }
+    if (y + h > g_height) {
+        h = g_height - y;
+    }
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+
+    for (i = 0; i < h; i++) {
+        fill_rect(x, y + i, w, 1, background_color_at(y + i));
+    }
+}
+
+/* 10.3 旋转加载圈（仿 Windows 11 启动画面的圆弧点阵）
+ *     做法：一圈均布 DOT_COUNT 个实心小圆点，每帧点亮其中连续 2 个，
+ *     弧头最亮、后一个暗一档，其余点保持暗态，看上去就是一段光弧绕圈旋转。
+ *
+ *     绘制顺序很关键：先把整圈暗点铺满，再叠亮点，否则亮点会被暗点覆盖。
+ *     点位坐标用 45 度间隔的单位圆整数近似（基准 1000），因此不需要 libm。
+ */
+#define DOT_COUNT      8          /* 一圈 8 个点，相邻间隔 45 度 */
+#define DOT_RADIUS     3          /* 单个点的半径，太小会看不清旋转 */
+
+/* 8 个点的单位圆坐标（45 度间隔，sin45=cos45=0.707），
+ * y 轴向下为正，故 sin 取负。点位从 3 点钟方向开始逆时针排列。 */
+static const int k_dot_dx[DOT_COUNT] = {
+     1000,   707,     0,  -707,
+    -1000,  -707,     0,   707
+};
+static const int k_dot_dy[DOT_COUNT] = {
+        0,  -707, -1000,  -707,
+        0,   707,  1000,   707
+};
+static const int k_dot_norm = 1000;   /* 坐标基准值，用于把整数换算回像素 */
+
+/* 10.3.1 画一个抗锯齿实心圆
+ *        半径只有几个像素，若按整数半宽逐行填充，边缘会出现明显台阶。
+ *        这里改用「距离平方」判断覆盖率：内部整像素直接填充，
+ *        边界一圈按 (r2 + r - d2)/(2r + 1) 计算 alpha 做混合，
+ *        相当于把边缘像素当作部分覆盖，视觉上平滑很多。
+ */
+static void fill_circle(int cx, int cy, int radius, uint32_t color)
+{
+    int dy;
+
+    if (radius <= 0) {
+        return;
+    }
+    for (dy = -radius - 1; dy <= radius + 1; dy++) {
+        int dx;
+
+        for (dx = -radius - 1; dx <= radius + 1; dx++) {
+            int d2 = dx * dx + dy * dy;
+            int r2 = radius * radius;
+
+            if (d2 < r2 - radius) {
+                put_pixel(cx + dx, cy + dy, color);
+            } else if (d2 < r2 + radius) {
+                int alpha = ((r2 + radius) - d2) * 255 / (2 * radius + 1);
+
+                if (alpha > 0) {
+                    blend_pixel(cx + dx, cy + dy, color, (uint32_t)alpha);
+                }
+            }
+        }
+    }
+}
+
+/* 10.3.2 画加载圈
+ *       frame 是帧序号，相位 (frame % DOT_COUNT) 决定光弧位置。
+ *       光弧固定 2 个点，弧头最亮、后一点暗一档，形成拖尾。
+ */
+static void draw_spinner(int cx, int cy, int radius, int frame)
+{
+    int i;
+
+    /* 先铺整圈暗点 */
+    for (i = 0; i < DOT_COUNT; i++) {
+        int px = cx + (k_dot_dx[i] * radius) / k_dot_norm;
+        int py = cy + (k_dot_dy[i] * radius) / k_dot_norm;
+
+        fill_circle(px, py, DOT_RADIUS, RGB(52, 52, 58));
+    }
+
+    /* 再叠亮弧：弧头最亮，向后两个点逐渐变暗 */
+    for (i = 0; i < 2; i++) {
+        int      idx = (frame + i) % DOT_COUNT;
+        int      px  = cx + (k_dot_dx[idx] * radius) / k_dot_norm;
+        int      py  = cy + (k_dot_dy[idx] * radius) / k_dot_norm;
+        uint32_t c;
+
+        if (i == 0) {
+            c = COLOR_BRAND;                    /* 弧头：品牌金色 */
+        } else {
+            c = RGB(0x8E, 0x84, 0x0E);          /* 尾点：暗一档 */
+        }
+        fill_circle(px, py, DOT_RADIUS, c);
+    }
+}
+
+/* 10.4 无符号整数转十进制字符串（返回字符数，不含结尾 0） */
+static int u32_to_dec(uint32_t value, char *buf)
+{
+    char tmp[12];
+    int  n = 0;
+    int  i = 0;
+
+    if (value == 0) {
+        buf[0] = '0';
+        return 1;
+    }
+    while (value > 0 && n < 12) {
+        tmp[n++] = (char)('0' + (value % 10));
+        value /= 10;
+    }
+    while (n > 0) {
+        buf[i++] = tmp[--n];
+    }
+    return i;
+}
+
+/* 10.5 加载界面整体布局（仿 Windows 11 启动画面）
+ *      竖向结构（以 1920x1080 为例）：
+ *        徽标    : 水平居中，中心在 42% 屏高，边长约 1/5 屏高（比旧版小很多）
+ *        加载圈  : 徽标正下方，一圈 8 个实心点绕圈旋转
+ *        页脚    : 左下版本信息，右下实时分辨率（数值来自帧缓冲标签）
+ *
+ *      与旧版的区别：取消大号品牌字与进度条，让画面留白更多，
+ *      视觉重心集中在「小徽标 + 旋转加载圈」，更接近系统启动画面。
+ */
+static int g_spin_cx;
+static int g_spin_cy;
+static int g_spin_r;
+static int g_glow_cx;
+static int g_glow_cy;
+static int g_glow_r;
+
+/* 秒数绘制函数定义在 draw_loading_screen 之后，这里先声明，供首帧调用。 */
+
+static void draw_loading_screen(void)
+{
+    int cx      = g_width / 2;
+    int logo    = g_height / 7;
+    int logo_cy = (g_height * 38) / 100;
+    int spin_r  = 26;
+    int spin_cy;
+
+    if (logo < 100) logo = 100;
+    if (logo > 200) logo = 200;
+    if (g_height < 600) spin_r = 20;
+
+    spin_cy = logo_cy + logo / 2 + 78;
+
+    /* 10.5.1 背景 */
+    draw_background();
+
+    /* 10.5.2 先铺光晕再画徽标，徽标本体覆盖中心区域 */
+    g_glow_cx = cx;
+    g_glow_cy = logo_cy;
+    g_glow_r  = logo / 2 + 110;
+
+    draw_logo_glow(g_glow_cx, g_glow_cy, g_glow_r);
+    draw_logo(cx, logo_cy, logo);
+
+    /* 10.5.3 记录加载圈几何，供动画循环复用 */
+    g_spin_cx  = cx;
+    g_spin_cy  = spin_cy;
+    g_spin_r   = spin_r;
+
+    /* 10.5.4 首帧加载圈 */
+    draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, 0);
+
+    /* 10.5.5 页脚：一条细分隔线 + 左侧版本 + 右侧实时显示参数 */
+    draw_hline(48, g_height - 62, g_width - 96, RGB(30, 34, 52));
+
+    draw_string("Lunar OS 1.0", 48, g_height - 48, COLOR_TEXT_MUTE, 1);
+    draw_string("build 20261129", 48, g_height - 28, COLOR_TEXT_MUTE, 1);
+
+    {
+        char info[48];
+        int  n = 0;
+        int  x;
+
+        /* 由帧缓冲标签实际读到的宽、高、色深拼出 "1920 x 1080 @ 32 bpp" */
+        n += u32_to_dec((uint32_t)g_width, info + n);
+        info[n++] = ' ';
+        info[n++] = 'x';
+        info[n++] = ' ';
+        n += u32_to_dec((uint32_t)g_height, info + n);
+        info[n++] = ' ';
+        info[n++] = '@';
+        info[n++] = ' ';
+        n += u32_to_dec((uint32_t)g_bpp, info + n);
+        info[n++] = ' ';
+        info[n++] = 'b';
+        info[n++] = 'p';
+        info[n++] = 'p';
+        info[n]   = 0;
+
+        x = g_width - 48 - string_width(info, 1);
+        draw_string(info, x, g_height - 28, COLOR_TEXT_MUTE, 1);
+    }
+}
+
+/* 10.6.1 启动动画循环
+ *      每帧先用背景渐变擦掉旧圈所在的方形区域，再按新相位重画。
+ *      累计到 total_ms 后返回，由调用者切换到登录界面。
+ *      帧间隔由 PIT 计时控制（内核没有开中断，不能用定时中断驱动动画）。
+ */
+static void boot_animation(int total_ms)
+{
+    int frame   = 1;
+    int elapsed = 0;
+
+    while (elapsed < total_ms) {
+        int margin = g_spin_r + DOT_RADIUS + 3;
+        int bx     = g_spin_cx - margin;
+        int by     = g_spin_cy - margin;
+
+        /* 先恢复背景，再恢复光晕：加载圈整块都落在光晕范围内，
+         * 只铺背景会把光晕抹掉，留下一个可见的暗方块。 */
+        background_rect(bx, by, margin * 2, margin * 2);
+        glow_rect(bx, by, margin * 2, margin * 2,
+                  g_glow_cx, g_glow_cy, g_glow_r);
+
+        draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, frame);
+
+        pit_wait_ms(90);
+        elapsed += 90;
+        frame++;
+    }
+}
+
+/* -----------------------------------------------------------------------------
+ * 10.7 登录界面（仿 Windows 11 登录页）
+ *      竖向结构：
+ *        徽标    : 屏幕上方偏中，尺寸比加载界面更小
+ *        用户名  : 徽标正下方，较大字号
+ *        密码框  : 用户名下方，带占位提示与边框
+ *        提示    : 密码框下方的小字说明
+ *        页脚    : 与加载界面一致
+ *
+ *      密码框是可输入的：鼠标点击后获得焦点，键盘字符直接写入框内，
+ *      末尾跟随一条闪烁的竖线光标（详见 10.10）。
+ * -------------------------------------------------------------------------- */
+
+/* 10.7.1 密码框
+ *        一个圆角矩形边框 + 内部深色底 + 占位文字。
+ *        占位文字用弱灰色，模仿 Windows 未聚焦时的提示样式。
+ *        hint 传 0 表示不画占位文字（已聚焦或有内容时由调用者这样调用）。
+ *        focused 为 1 时边框换成品牌色，作为「当前可输入」的视觉提示。
+ *
+ *        圆角半径 20px，高度 56px —— 半径正好等于 h/2，两端是完整的半圆，
+ *        整体是一个细长的胶囊（pill）。
+ *
+ *        为什么不直接用 60px 半径：60px 要求高度 >= 120px，那样输入框会变成
+ *        一个又高又胖的胶囊，与旁边的 120×34 按钮比例完全失衡。20px 在
+ *        56px 高度上同样是「最大圆角」（h/2），视觉上更接近现代登录框。
+ */
+#define PWD_RADIUS 20
+#define PWD_BORDER 2
+
+static void draw_password_box(int x, int y, int w, int h, const char *hint,
+                              int focused)
+{
+    fill_round_rect(x, y, w, h, PWD_RADIUS, RGB(26, 30, 44));
+    draw_round_rect_thick(x, y, w, h, PWD_RADIUS, PWD_BORDER,
+                          focused ? COLOR_BRAND : RGB(64, 70, 92));
+
+    if (hint != 0) {
+        int th = 16;
+        int tx = x + 20;
+        int ty = y + (h - th) / 2;
+
+        draw_string(hint, tx, ty, COLOR_TEXT_MUTE, 1);
+    }
+}
+
+/* 10.7.2 登录按钮
+ *        品牌色圆角块 + 居中白字。仅静态展示，不做悬停/点击。
+ */
+static void draw_login_button(int x, int y, int w, int h, const char *label)
+{
+    fill_round_rect(x, y, w, h, h / 2, COLOR_BRAND);
+    draw_string_center(label, x + w / 2, y + (h - 16) / 2, RGB(20, 22, 30), 1);
+}
+
+/* 热区注册（定义在 10.9，这里先声明） */
+static void login_hotzones(int pwd_x, int pwd_y, int pwd_w, int pwd_h,
+                           int btn_x, int btn_y, int btn_w, int btn_h);
+
+/* 密码框重绘（定义在 10.10，这里先声明）
+ * 密码框的内容随输入变化，因此不再由本函数直接画死，
+ * 而是统一交给输入模块按「焦点 / 内容 / 光标闪烁」状态重绘。 */
+static void password_box_render(void);
+
+/* 输入模块回调（定义在 10.10，鼠标轮询负责把事件分发进来） */
+static void keyboard_handle(uint8_t code);
+static void login_click(int x, int y);
+static void login_submit(void);
+static void input_blink_tick(void);
+
+/* 10.7.3 登录界面整体布局 */
+static void draw_login_screen(void)
+{
+    int cx      = g_width / 2;
+    int logo    = g_height / 9;
+    int logo_cy = (g_height * 30) / 100;
+    int card_w;
+    int card_h;
+    int card_x;
+    int card_y;
+
+    if (logo < 80)  logo = 80;
+    if (logo > 150) logo = 150;
+
+    /* 10.7.3.1 背景（沿用加载界面的同一套垂直渐变，切换时不会突兀） */
+    draw_background();
+
+    /* 10.7.3.2 徽标光晕 + 徽标 */
+    draw_logo_glow(cx, logo_cy, logo / 2 + 80);
+    draw_logo(cx, logo_cy, logo);
+
+    /* 10.7.3.3 用户名
+     *        该名称对应 L:\Lunar\USERS.OAS 中的默认用户记录
+     *        （BM.py 十六进制编码：41 64 6D 69 6E）。
+     *        当前内核尚无文件系统，无法读取该文件，故使用硬编码默认值。 */
+    draw_string_center("Admin", cx, logo_cy + logo / 2 + 44, COLOR_TEXT_LIGHT, 3);
+
+    /* 10.7.3.4 密码框与登录按钮
+     *        宽度随屏宽自适应，但限制在 320~420 之间，
+     *        过窄时占位文字会被截断，过宽则显得松散。 */
+    card_w = g_width / 5;
+    if (card_w < 320) card_w = 320;
+    if (card_w > 420) card_w = 420;
+    card_h = 56;                        /* = 2 × PWD_RADIUS，两端为完整半圆 */
+
+    card_x = cx - card_w / 2;
+    card_y = logo_cy + logo / 2 + 150;
+
+    /* 注册热区：密码框 -> I-beam，按钮 -> 手形。
+     * 必须在画密码框之前完成，因为 password_box_render 会读取这组坐标。 */
+    login_hotzones(card_x, card_y, card_w, card_h,
+                   card_x + card_w - 120, card_y + card_h + 16, 120, 34);
+
+    /* 按钮靠右对齐密码框右边缘，宽 120，与密码框留 16px 间距 */
+    draw_login_button(card_x + card_w - 120, card_y + card_h + 16,
+                      120, 34, "Sign in");
+
+    password_box_render();
+
+    /* 10.7.3.6 页脚：与加载界面保持一致的版式 */
+    draw_hline(48, g_height - 62, g_width - 96, RGB(30, 34, 52));
+    draw_string("Lunar OS 1.0", 48, g_height - 48, COLOR_TEXT_MUTE, 1);
+    draw_string("build 20261129", 48, g_height - 28, COLOR_TEXT_MUTE, 1);
+
+    /* 光标由 kmain 在初始化鼠标后单独放置，本函数只负责静态画面 */
+}
+
+/* -----------------------------------------------------------------------------
+ * 10.8 鼠标光标绘制（支持多光标与单色语义）
+ *      资源来自 cursors.h（由 tools/gen_cursor.py 生成），含三种光标：
+ *        CURSOR_ARROW  普通箭头（32bpp）
+ *        CURSOR_IBEAM  文本输入竖线（1bpp 单色）
+ *        CURSOR_HAND   链接/按钮手形（32bpp）
+ *
+ *      编码格式：每行是一串游程段，每段 5 字节 (count, B, G, R, A)，
+ *      count == 0 表示该行结束。
+ *
+ *      A 的解释取决于 desc.mono：
+ *        mono == 0（32bpp）：A 是 0~255 透明度，按 alpha 混合绘制。
+ *        mono == 1（1bpp） ：A 是语义值：
+ *            A == 0  透明
+ *            A == 1  自适应前景：背景暗则画白、背景亮则画黑
+ *            A == 2  反色：把背景颜色取反
+ *          单色光标必须这样处理，否则纯黑 I-beam 在深色密码框上完全看不见。
+ *
+ *      游程编码让三种光标合计只占 2665 字节，比原始位图小得多。
+ * -------------------------------------------------------------------------- */
+
+static int g_cursor_id = CURSOR_ARROW;      /* 当前光标，默认箭头 */
+
+/* 10.8.1 设置当前光标
+ *        切换后由调用者负责重绘（本函数只改状态，不碰帧缓冲）。
+ */
+void cursor_set(int id)
+{
+    if (id < 0 || id >= CURSOR_COUNT) {
+        return;
+    }
+    g_cursor_id = id;
+}
+
+/* 10.8.2 取当前光标描述符 */
+static const cursor_desc *cursor_current(void)
+{
+    return &k_cursors[g_cursor_id];
+}
+
+/* 10.8.3 读取某点背景亮度，用于单色光标自适应配色
+ *        返回 0~255 的近似亮度（RGB 加权和），越界按暗背景处理。
+ */
+static uint32_t cursor_bg_luma(int x, int y)
+{
+    uint32_t c;
+
+    if (x < 0 || y < 0 || x >= g_width || y >= g_height) {
+        return 0;
+    }
+    c = g_fb[(size_t)y * (size_t)g_pitch + (size_t)x];
+    return ((c >> 16) & 0xFF) * 3 + ((c >> 8) & 0xFF) * 6 + (c & 0xFF);
+}
+
+/* 10.8.4 在 (x, y) 处绘制当前光标左上角 */
+void cursor_draw(int x, int y)
+{
+    const cursor_desc *cd  = cursor_current();
+    int                row;
+
+    for (row = 0; row < cd->size; row++) {
+        unsigned int p   = cd->row_off[row];
+        unsigned int end = cd->row_off[row + 1];
+        int          col = 0;
+
+        while (p + 4 < end) {
+            unsigned int count = cd->rle[p + 0];
+            unsigned int b     = cd->rle[p + 1];
+            unsigned int g     = cd->rle[p + 2];
+            unsigned int r     = cd->rle[p + 3];
+            unsigned int a     = cd->rle[p + 4];
+            unsigned int i;
+
+            if (count == 0) {
+                break;                      /* 行结束标记 */
+            }
+
+            if (cd->mono == 0) {
+                /* 32bpp：正常 alpha 混合 */
+                if (a != 0) {
+                    uint32_t color = RGB(r, g, b);
+
+                    if (a >= 255) {
+                        for (i = 0; i < count; i++) {
+                            put_pixel(x + col + (int)i, y + row, color);
+                        }
+                    } else {
+                        for (i = 0; i < count; i++) {
+                            blend_pixel(x + col + (int)i, y + row, color, a);
+                        }
+                    }
+                }
+            } else {
+                /* 单色：按语义与背景亮度决定颜色 */
+                for (i = 0; i < count; i++) {
+                    int      px = x + col + (int)i;
+                    int      py = y + row;
+
+                    if (a == 1) {
+                        uint32_t luma  = cursor_bg_luma(px, py);
+                        uint32_t color = (luma > 0x500) ? RGB(0, 0, 0)
+                                                        : RGB(255, 255, 255);
+                        put_pixel(px, py, color);
+                    } else if (a == 2) {
+                        if (px >= 0 && py >= 0 && px < g_width && py < g_height) {
+                            uint32_t c = g_fb[(size_t)py * (size_t)g_pitch + (size_t)px];
+                            put_pixel(px, py, (~c) & 0x00FFFFFFu);
+                        }
+                    }
+                }
+            }
+
+            col += (int)count;
+            p   += 5;
+        }
+    }
+}
+
+/* 10.8.5 按热点定位绘制
+ *        调用者给出「希望热点落在哪个屏幕坐标」，本函数换算成左上角。
+ *        三种光标热点不同：箭头 (0,0)、I-beam (15,16)、手形 (6,0)，
+ *        因此热点必须从描述符里取，不能写死。 */
+void cursor_draw_at_hotspot(int hot_x, int hot_y)
+{
+    const cursor_desc *cd = cursor_current();
+
+    cursor_draw(hot_x - cd->hot_x, hot_y - cd->hot_y);
+}
+
+/* -----------------------------------------------------------------------------
+ * 10.9 PS/2 鼠标驱动与动态光标
+ *      本系统不安装 IDT/PIC 中断，因此鼠标采用「轮询」方式读取：
+ *      主循环不断检查 8042 控制器状态端口，有数据就读一个字节。
+ *
+ *      数据包格式（标准 PS/2 三字节包，滚轮鼠标兼容）：
+ *        byte0 : bit0 左键  bit1 右键  bit2 中键  bit3 恒为 1（同步位）
+ *                bit4 X 符号  bit5 Y 符号  bit6/7 溢出
+ *        byte1 : X 位移（8 位有符号，用 byte0 bit4 扩展符号）
+ *        byte2 : Y 位移（8 位有符号，bit5 扩展；正数表示「向上」）
+ *
+ *      光标采用「先保存背景、再绘制」的方式：移动时把上次覆盖的区域
+ *      还原回去，再在新位置保存背景并重画，避免整屏重绘造成闪烁。
+ * -------------------------------------------------------------------------- */
+
+#define PS2_DATA   0x60
+#define PS2_STATUS 0x64
+
+static int      g_cur_x;              /* 光标热点当前屏幕坐标 */
+static int      g_cur_y;
+static int      g_cursor_active;      /* 光标是否已放置（决定能否安全擦除） */
+static uint32_t g_cur_under[CURSOR_SIZE * CURSOR_SIZE];  /* 光标下方背景快照 */
+
+static uint8_t  g_mouse_packet[3];    /* 正在拼装的鼠标数据包 */
+static int      g_mouse_len;
+static int      g_mouse_left;         /* 左键上一次的状态，用于检测按下沿 */
+
+/* 10.9.1 等待输入缓冲可写（bit1 清零），带超时避免无设备时死等 */
+static int ps2_wait_write(void)
+{
+    int i;
+
+    for (i = 0; i < 200000; i++) {
+        if ((inb(PS2_STATUS) & 0x02) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 10.9.2 等待输出缓冲有数据（bit0 置位），带超时 */
+static int ps2_wait_read(void)
+{
+    int i;
+
+    for (i = 0; i < 200000; i++) {
+        if (inb(PS2_STATUS) & 0x01) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 10.9.3 向控制器命令端口写一字节 */
+static void ps2_cmd(uint8_t value)
+{
+    ps2_wait_write();
+    outb(PS2_STATUS, value);
+}
+
+/* 10.9.4 向数据端口写一字节 */
+static void ps2_data_out(uint8_t value)
+{
+    ps2_wait_write();
+    outb(PS2_DATA, value);
+}
+
+/* 10.9.5 从数据端口读一字节，成功返回 1 */
+static int ps2_data_in(uint8_t *value)
+{
+    if (!ps2_wait_read()) {
+        return 0;
+    }
+    *value = inb(PS2_DATA);
+    return 1;
+}
+
+/* 10.9.6 向鼠标发送命令并等待 ACK(0xFA) */
+static int mouse_command(uint8_t cmd)
+{
+    uint8_t ack;
+
+    ps2_cmd(0xD4);              /* 下一个字节发给辅助设备（鼠标） */
+    ps2_data_out(cmd);
+    if (!ps2_data_in(&ack)) {
+        return 0;
+    }
+    return ack == 0xFA;
+}
+
+/* 10.9.7 初始化 8042 控制器，同时启用键盘与鼠标
+ *        返回值：1 表示鼠标可用，0 表示无鼠标或鼠标初始化失败。
+ *        键盘是否可用不影响返回值——键盘与鼠标是两个独立接口，
+ *        鼠标坏掉时键盘仍应能输入，因此这里把两者分开处理。
+ */
+static int ps2_init(void)
+{
+    uint8_t dummy;
+    int i;
+
+    ps2_cmd(0xAD);              /* 先禁用键盘接口，清理状态 */
+    ps2_cmd(0xA7);              /* 禁用第二 PS/2 端口 */
+
+    /* 清空残留的输出缓冲，否则后续 ACK 会读到旧数据 */
+    for (i = 0; i < 32; i++) {
+        if (!ps2_data_in(&dummy)) {
+            break;
+        }
+    }
+
+    /* 启用第一 PS/2 端口（键盘），并让键盘开启扫描（0xF4）。
+     * GRUB 退出时键盘状态不确定，可能处于关闭扫描或改过扫描码集的状态，
+     * 这里显式发一次 0xF4，保证内核拿到的是标准 set 1 扫描码。 */
+    ps2_cmd(0xAE);
+    ps2_data_out(0xF4);
+
+    /* 吃掉键盘回的 ACK(0xFA)，避免它被后续鼠标握手误读 */
+    for (i = 0; i < 32; i++) {
+        if (!ps2_data_in(&dummy)) {
+            break;
+        }
+    }
+
+    ps2_cmd(0xA8);              /* 启用辅助设备（鼠标） */
+
+    if (!mouse_command(0xF6)) { /* 恢复默认参数 */
+        return 0;
+    }
+    if (!mouse_command(0xF4)) { /* 开启数据上报 */
+        return 0;
+    }
+    return 1;
+}
+
+/* 10.9.8 登录界面热区（用于切换光标形状）
+ *        与 draw_login_screen 中的布局保持一致：
+ *          密码框 -> I-beam
+ *          登录按钮 -> 手形
+ *          其他区域 -> 普通箭头
+ */
+static int g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h;
+static int g_btn_x, g_btn_y, g_btn_w, g_btn_h;
+
+static void login_hotzones(int pwd_x, int pwd_y, int pwd_w, int pwd_h,
+                           int btn_x, int btn_y, int btn_w, int btn_h)
+{
+    g_pwd_x = pwd_x; g_pwd_y = pwd_y; g_pwd_w = pwd_w; g_pwd_h = pwd_h;
+    g_btn_x = btn_x; g_btn_y = btn_y; g_btn_w = btn_w; g_btn_h = btn_h;
+}
+
+static int inside(int x, int y, int rx, int ry, int rw, int rh)
+{
+    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+/* 10.9.9 根据光标热点所在区域选择光标形状 */
+static int cursor_pick_id(int x, int y)
+{
+    if (inside(x, y, g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h)) {
+        return CURSOR_IBEAM;
+    }
+    if (inside(x, y, g_btn_x, g_btn_y, g_btn_w, g_btn_h)) {
+        return CURSOR_HAND;
+    }
+    return CURSOR_ARROW;
+}
+
+/* 10.9.10 还原光标覆盖处的背景 */
+static void cursor_restore(void)
+{
+    const cursor_desc *cd  = cursor_current();
+    int                bx  = g_cur_x - cd->hot_x;
+    int                by  = g_cur_y - cd->hot_y;
+    int                row;
+    int                col;
+
+    for (row = 0; row < cd->size; row++) {
+        for (col = 0; col < cd->size; col++) {
+            put_pixel(bx + col, by + row,
+                      g_cur_under[row * CURSOR_SIZE + col]);
+        }
+    }
+}
+
+/* 10.9.9 保存光标覆盖处的背景
+ *        越界像素记为 0，还原时 put_pixel 会自动裁剪，
+ *        因此不会把屏幕外的数据写进帧缓冲。
+ */
+static void cursor_capture(void)
+{
+    const cursor_desc *cd  = cursor_current();
+    int                bx  = g_cur_x - cd->hot_x;
+    int                by  = g_cur_y - cd->hot_y;
+    int                row;
+    int                col;
+
+    for (row = 0; row < CURSOR_SIZE; row++) {
+        for (col = 0; col < CURSOR_SIZE; col++) {
+            int      px = bx + col;
+            int      py = by + row;
+            uint32_t c  = 0;
+
+            if (px >= 0 && py >= 0 && px < g_width && py < g_height) {
+                c = g_fb[(size_t)py * (size_t)g_pitch + (size_t)px];
+            }
+            g_cur_under[row * CURSOR_SIZE + col] = c;
+        }
+    }
+}
+
+/* 10.9.11 在指定热点位置首次放置光标（屏幕刚重绘完时调用） */
+static void cursor_place(int x, int y)
+{
+    g_cur_x = x;
+    g_cur_y = y;
+    g_cursor_id = cursor_pick_id(x, y);
+
+    cursor_capture();
+    cursor_draw_at_hotspot(g_cur_x, g_cur_y);
+
+    g_cursor_active = 1;
+}
+
+/* 10.9.12 局部重绘前后的光标保护
+ *         输入框内容变化时会重绘一小块区域，如果鼠标正好压在这块区域上，
+ *         直接重绘会把光标像素盖掉，等光标移走时又还原出错误背景，留下残影。
+ *         所以统一用 suspend/resume 包住：先把光标擦回背景，重绘，再快照并画回。
+ *
+ *         g_cursor_active 为 0 表示光标还没放置（登录界面首次绘制时就是这种情况），
+ *         此时快照区全是 0，若还原会把屏幕涂黑，因此必须跳过。
+ */
+static void cursor_suspend(void)
+{
+    if (g_cursor_active) {
+        cursor_restore();
+    }
+}
+
+static void cursor_resume(void)
+{
+    if (g_cursor_active) {
+        cursor_capture();
+        cursor_draw_at_hotspot(g_cur_x, g_cur_y);
+    }
+}
+
+/* 10.9.13 按位移移动光标
+ *         顺序：还原旧位置背景 -> 更新坐标与形状 -> 保存新位置背景 -> 重画。
+ *         热点限制在屏幕内，避免光标完全移出画面后无法找回。
+ *
+ *         注意：还原必须发生在改坐标之前，且要用「旧形状」的尺寸，
+ *         否则从手形切到 I-beam 时会留下未擦除的残影。
+ */
+static void cursor_move(int dx, int dy)
+{
+    int nx = g_cur_x + dx;
+    int ny = g_cur_y + dy;
+    int new_id;
+
+    if (nx < 0) {
+        nx = 0;
+    }
+    if (ny < 0) {
+        ny = 0;
+    }
+    if (nx > g_width - 1) {
+        nx = g_width - 1;
+    }
+    if (ny > g_height - 1) {
+        ny = g_height - 1;
+    }
+
+    new_id = cursor_pick_id(nx, ny);
+    if (nx == g_cur_x && ny == g_cur_y && new_id == g_cursor_id) {
+        return;
+    }
+
+    cursor_restore();               /* 用旧形状、旧坐标擦除 */
+
+    g_cur_x     = nx;
+    g_cur_y     = ny;
+    g_cursor_id = new_id;
+
+    cursor_capture();               /* 用新形状、新坐标快照 */
+    cursor_draw_at_hotspot(g_cur_x, g_cur_y);
+}
+
+/* 10.9.14 轮询 8042 控制器，把鼠标与键盘数据分别派发
+ *         每次最多处理 32 字节，避免单次调用占用过长时间。
+ *         状态端口 bit5 = 1 表示数据来自鼠标（辅助设备），
+ *         bit5 = 0 表示来自键盘，交给 10.10 的输入模块处理。
+ */
+static void mouse_poll(void)
+{
+    int guard;
+
+    for (guard = 0; guard < 32; guard++) {
+        uint8_t status = inb(PS2_STATUS);
+        uint8_t data;
+
+        if ((status & 0x01) == 0) {
+            return;                         /* 输出缓冲空，本次轮询结束 */
+        }
+
+        data = inb(PS2_DATA);
+
+        if ((status & 0x20) == 0) {
+            keyboard_handle(data);          /* 键盘数据，交给输入模块 */
+            continue;
+        }
+
+        /* 同步：包首字节的 bit3 必须为 1，否则丢弃重新对齐 */
+        if (g_mouse_len == 0 && (data & 0x08) == 0) {
+            continue;
+        }
+
+        g_mouse_packet[g_mouse_len++] = data;
+        if (g_mouse_len < 3) {
+            continue;
+        }
+        g_mouse_len = 0;
+
+        {
+            uint8_t flags = g_mouse_packet[0];
+            int     dx    = (int)g_mouse_packet[1];
+            int     dy    = (int)g_mouse_packet[2];
+
+            /* 溢出位为 1 时位移不可信，跳过这一包 */
+            if (flags & 0xC0) {
+                continue;
+            }
+
+            if (flags & 0x10) {
+                dx -= 256;
+            }
+            if (flags & 0x20) {
+                dy -= 256;
+            }
+
+            /* PS/2 的 Y 正方向是「向上」，屏幕坐标是「向下」，所以取反 */
+            if (dx != 0 || dy != 0) {
+                cursor_move(dx, -dy);
+            }
+
+            /* 左键只在「按下沿」触发一次，避免按住时连续触发。
+             * 坐标用光标热点位置，即用户看到的箭头尖所指之处。 */
+            {
+                int pressed = (flags & 0x01) != 0;
+
+                if (pressed && !g_mouse_left) {
+                    login_click(g_cur_x, g_cur_y);
+                }
+                g_mouse_left = pressed;
+            }
+        }
+    }
+}
+
+/* -----------------------------------------------------------------------------
+ * 10.10 键盘输入与密码框状态
+ *       键盘同样通过轮询 8042 控制器读取，不安装任何中断。
+ *       使用 PS/2 set 1 扫描码：低 7 位是键码，bit7 置位表示「抬起」。
+ *       0xE0 是扩展键前缀（方向键、小键盘除号等），本系统暂时忽略这些键。
+ *
+ *       状态机只有两个：焦点（是否可输入）与光标可见性（闪烁相位）。
+ *       任何状态变化都走 password_box_render() 整块重绘，
+ *       因为密码框很小（约 320×56），重绘开销远小于维护增量刷新的复杂度。
+ * -------------------------------------------------------------------------- */
+
+#define PWD_FILL      RGB(26, 30, 44)   /* 密码框内部底色 */
+#define PWD_MAX       32                /* 密码最大长度，受框宽限制 */
+#define BLINK_TICKS   ((uint32_t)(PIT_HZ / 2))  /* 光标闪烁半周期 = 500ms */
+
+static char     g_pwd_text[PWD_MAX];    /* 已输入的字符（明文保存） */
+static int      g_pwd_len;
+static int      g_pwd_focus;            /* 1 = 密码框有焦点，可接收键盘 */
+static int      g_caret_on = 1;         /* 光标当前是否可见（闪烁相位） */
+static int      g_key_shift;            /* 左右 Shift 是否按下 */
+static int      g_key_ext;              /* 上一个字节是 0xE0 扩展前缀 */
+
+static uint16_t g_blink_prev;           /* 上次读到的 PIT 计数 */
+static uint32_t g_blink_acc;            /* 自上次翻转以来累计的计数 */
+
+/* 10.10.0 密码来源与校验
+ *         L:\Lunar\POWSSD.OAS —— 纯文本，统一采用 UTF-8 编码 + CNLF 换行，
+ *         即用反斜杠 \ 表示换行（文件里可能有多条记录，一行一条）。
+ *         首条记录就是默认密码，内容为 1234。
+ *
+ *         内核尚无文件系统，读不到真实文件，因此把文件内容原样内嵌成 C
+ *         字符串：字符集与换行规则和真实文件完全一致，等文件系统就绪后
+ *         只需把 k_powssd_oas 换成「读文件得到的缓冲区」，下面的解析逻辑
+ *         无需改动。若将来文件有多条记录，写成 "1234\\5678" 即可。
+ */
+static const char k_powssd_oas[] = "1234";
+
+/* 取出首条记录：从开头直到第一个 \ 为止，返回字节长度 */
+static int password_record(const char **out)
+{
+    const char *p = k_powssd_oas;
+    int         n = 0;
+
+    *out = p;
+    while (*p != 0 && *p != '\\') {
+        p++;
+        n++;
+    }
+    return n;
+}
+
+/* 逐字节精确比对：长度必须相同，且每个字节都相等。
+ * 键盘只能产生 ASCII，密码本身也是 ASCII，因此按字节比较与按字符比较等价。 */
+static int password_verify(void)
+{
+    const char *rec;
+    int         n = password_record(&rec);
+    int         i;
+
+    if (n != g_pwd_len) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        if (g_pwd_text[i] != rec[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 10.10.1 PS/2 set 1 扫描码 -> ASCII（未按 Shift）
+ *         只覆盖主键盘区，功能键、方向键一律映射为 0 表示忽略。
+ */
+static const char k_keymap[0x3A] = {
+/* 00 */ 0,    0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b','\t',
+/* 10 */ 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
+/* 1E */ 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,  '\\',
+/* 2C */ 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,    0,    0,   ' '
+};
+
+/* 10.10.2 同一位置按下 Shift 后的字符 */
+static const char k_keymap_shift[0x3A] = {
+/* 00 */ 0,    0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b','\t',
+/* 10 */ 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,
+/* 1E */ 'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,  '|',
+/* 2C */ 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,    0,    0,   ' '
+};
+
+/* 10.10.3 光标位置计算
+ *         光标紧跟在最后一个字符之后，宽 2px、高 16px（与字形等高）。
+ *         注意这不是鼠标光标，而是输入框内的「插入点」。
+ */
+static int caret_x(void)
+{
+    return g_pwd_x + 20 + g_pwd_len * 8;
+}
+
+static int caret_y(void)
+{
+    return g_pwd_y + (g_pwd_h - 16) / 2;
+}
+
+/* 10.10.4 密码框整块重绘
+ *         绘制顺序：框体 -> 明文内容（用 * 掩码） -> 插入点光标。
+ *         占位提示词只在「无焦点且无内容」时显示，与 Windows 行为一致。
+ */
+static void password_box_render(void)
+{
+    const char *hint = (!g_pwd_focus && g_pwd_len == 0) ? "Password" : 0;
+    int         i;
+    int         ty;
+
+    cursor_suspend();
+
+    draw_password_box(g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h, hint, g_pwd_focus);
+
+    ty = caret_y();
+    for (i = 0; i < g_pwd_len; i++) {
+        draw_char('*', g_pwd_x + 20 + i * 8, ty, COLOR_TEXT, 1);
+    }
+
+    if (g_pwd_focus && g_caret_on) {
+        fill_rect(caret_x(), ty, 2, 16, COLOR_TEXT);
+    }
+
+    cursor_resume();
+}
+
+/* 10.10.5 错误提示行
+ *         位置在按钮下方：按钮底边 = 密码框底边 + 16 + 34，
+ *         提示行再往下留 12px，与 Windows 登录页的排布一致。
+ *
+ *         提示区宽度固定 360px 并居中于密码框：
+ *         文案「The password is incorrect. Try again.」共 41 个字符，
+ *         8×16 字体下宽 328px，360px 足以容纳，因此不必按字符串实测宽度，
+ *         固定区域也让擦除时不会漏掉边缘。
+ *
+ *         擦除用 background_rect 按原渐变重绘，不会在深色背景上留下色块。
+ */
+#define ERROR_W 360
+#define ERROR_H 16
+
+static int g_login_error;               /* 1 = 当前显示错误提示 */
+
+static int error_y(void)
+{
+    return g_pwd_y + g_pwd_h + 16 + 34 + 12;
+}
+
+static void error_render(void)
+{
+    int y  = error_y();
+    int cx = g_pwd_x + g_pwd_w / 2;
+    int x  = cx - ERROR_W / 2;
+
+    cursor_suspend();
+
+    background_rect(x, y - 3, ERROR_W, ERROR_H + 6);
+    if (g_login_error) {
+        draw_string_center("The password is incorrect. Try again.",
+                           cx, y, COLOR_DANGER, 1);
+    }
+
+    cursor_resume();
+}
+
+/* 10.10.6 输入一个可见字符
+ *         只接受可打印 ASCII（32~126），与 8×16 点阵字体的覆盖范围一致。
+ */
+static void input_char(char c)
+{
+    if (!g_pwd_focus || g_pwd_len >= PWD_MAX) {
+        return;
+    }
+    if (c < 32 || c > 126) {
+        return;
+    }
+    g_pwd_text[g_pwd_len++] = c;
+
+    /* 有输入就点亮光标并清空累计时间：
+     * 否则刚打完字光标可能正好处于熄灭相位，看起来像没反应。
+     * 这里只清累计值、不重读 PIT——input_blink_tick 每轮都会刷新
+     * g_blink_prev，它最多滞后一次轮询，误差可忽略。 */
+    g_caret_on  = 1;
+    g_blink_acc = 0;
+
+    /* 用户重新开始输入，旧的错误提示就不再适用，立即清掉 */
+    if (g_login_error) {
+        g_login_error = 0;
+        error_render();
+    }
+
+    password_box_render();
+}
+
+/* 10.10.6 退格：删掉最后一个字符
+ *         已空时不动作，否则会在空框里无谓重绘一次。
+ */
+static void input_backspace(void)
+{
+    if (!g_pwd_focus || g_pwd_len == 0) {
+        return;
+    }
+    g_pwd_len--;
+    g_caret_on  = 1;
+    g_blink_acc = 0;
+
+    if (g_login_error) {
+        g_login_error = 0;
+        error_render();
+    }
+
+    password_box_render();
+}
+
+/* 10.10.7 提交登录
+ *         空输入不校验，直接聚焦密码框让用户开始输入——这比弹一句错误更友好。
+ *         校验通过/失败都先打印到串口，方便在 QEMU 里确认逻辑确实跑到了。
+ *
+ *         密码正确时目前只打印标记，还没有「进入桌面」这一步：
+ *         后续接入文件系统与桌面环境后，在这里调用 desktop_enter() 之类的入口。
+ */
+static void login_submit(void)
+{
+    if (g_pwd_len == 0) {
+        if (!g_pwd_focus) {
+            g_pwd_focus = 1;
+            g_caret_on  = 1;
+            g_blink_acc = 0;
+            password_box_render();
+        }
+        return;
+    }
+
+    if (password_verify()) {
+        serial_puts("[lunar] password ok, login accepted\r\n");
+        g_login_error = 0;
+        error_render();
+        return;
+    }
+
+    serial_puts("[lunar] password rejected\r\n");
+    g_login_error = 1;
+    error_render();
+}
+
+/* 10.10.8 键盘扫描码处理
+ *         只做三件事：维护 Shift 状态、丢弃抬键与扩展键、把有效键转成字符。
+ *         长按会连续收到 make 码，因此字符自然重复，无需额外实现自动重复。
+ */
+static void keyboard_handle(uint8_t code)
+{
+    uint8_t make;
+
+    if (code == 0xE0) {             /* 扩展键前缀，下一字节属于扩展键 */
+        g_key_ext = 1;
+        return;
+    }
+    if (g_key_ext) {                /* 扩展键（方向键/Home/End 等）暂不支持 */
+        g_key_ext = 0;
+        return;
+    }
+    if (code == 0xFA || code == 0xEE) {   /* ACK / Echo，不是按键 */
+        return;
+    }
+
+    if (code & 0x80) {              /* bit7 = 抬键 */
+        make = (uint8_t)(code & 0x7F);
+        if (make == 0x2A || make == 0x36) {
+            g_key_shift = 0;        /* 左/右 Shift 抬起 */
+        }
+        return;
+    }
+
+    if (code == 0x2A || code == 0x36) {   /* 左/右 Shift 按下 */
+        g_key_shift = 1;
+        return;
+    }
+    if (code >= 0x3A) {             /* CapsLock / F1~F12 / NumLock 等，忽略 */
+        return;
+    }
+
+    if (code == 0x0E) {
+        input_backspace();
+        return;
+    }
+    if (code == 0x1C) {             /* Enter：等同点击登录按钮 */
+        login_submit();
+        return;
+    }
+
+    input_char(g_key_shift ? k_keymap_shift[code] : k_keymap[code]);
+}
+
+/* 10.10.9 鼠标点击分发
+ *         点在密码框 -> 取得焦点；点在按钮 -> 提交；点在其余空白处 -> 失去焦点。
+ *         按钮不触发 blur 是有意为之：登录按钮代表「提交当前输入」，
+ *         若点它就把焦点丢掉，视觉上会莫名其妙地退回未聚焦样式。
+ */
+static void login_click(int x, int y)
+{
+    if (inside(x, y, g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h)) {
+        if (!g_pwd_focus) {
+            g_pwd_focus = 1;
+            g_caret_on  = 1;
+            g_blink_acc = 0;
+            password_box_render();
+        }
+        return;
+    }
+
+    if (inside(x, y, g_btn_x, g_btn_y, g_btn_w, g_btn_h)) {
+        login_submit();
+        return;
+    }
+
+    if (g_pwd_focus) {
+        g_pwd_focus = 0;
+        password_box_render();
+    }
+}
+
+/* 10.10.10 光标闪烁
+ *         没有中断，所以用 PIT 计数在主循环里累计时间：
+ *         每次轮询读一次计数器，差值累加到 g_blink_acc，
+ *         够半个周期就翻转相位。这样闪烁频率与轮询频率无关。
+ *
+ *         闪烁只擦/画那 2×16 的插入点，不整块重绘密码框，开销极小。
+ */
+static void input_blink_reset(void)
+{
+    g_blink_prev = pit_read();
+    g_blink_acc  = 0;
+    g_caret_on   = 1;
+}
+
+static void input_blink_tick(void)
+{
+    uint16_t now = pit_read();
+
+    if (!g_pwd_focus) {
+        /* 无焦点时不累计，避免重新获得焦点后立刻闪一下 */
+        g_blink_prev = now;
+        g_blink_acc  = 0;
+        return;
+    }
+
+    g_blink_acc += (uint32_t)(uint16_t)(g_blink_prev - now);
+    g_blink_prev = now;
+
+    if (g_blink_acc < BLINK_TICKS) {
+        return;
+    }
+    g_blink_acc -= BLINK_TICKS;
+    g_caret_on = !g_caret_on;
+
+    cursor_suspend();
+    if (g_caret_on) {
+        fill_rect(caret_x(), caret_y(), 2, 16, COLOR_TEXT);
+    } else {
+        fill_rect(caret_x(), caret_y(), 2, 16, PWD_FILL);
+    }
+    cursor_resume();
+}
+
+/* -----------------------------------------------------------------------------
+ * 11. 内核主函数
+ *     参数 = Multiboot2 信息结构物理地址（由 boot.asm 传入）
+ *     boot.asm 同时写入了 RDI 与 RCX，因此本函数在 System V（Ubuntu gcc）
+ *     与 Microsoft x64（MinGW gcc）两种调用约定下都能正确取到参数。
+ * -------------------------------------------------------------------------- */
+void kmain(uint32_t mb_info_addr)
+{
+    mb2_info *info = (mb2_info *)(size_t)mb_info_addr;
+    mb2_tag  *tag;
+    uint32_t  offset;
+
+    serial_init();
+    serial_puts("[lunar] entered 64-bit long mode\r\n");
+
+    /* 11.1 遍历所有 Multiboot2 标签，寻找 type = 8 的帧缓冲标签 */
+    tag = (mb2_tag *)((uint8_t *)info + 8);
+    for (offset = 8; offset < info->total_size; ) {
+        if (tag->type == 8) {
+            mb2_tag_framebuffer *fb = (mb2_tag_framebuffer *)tag;
+
+            g_fb     = (uint32_t *)(size_t)fb->framebuffer_addr;
+            g_width  = (int)fb->framebuffer_width;
+            g_height = (int)fb->framebuffer_height;
+            g_pitch  = (int)(fb->framebuffer_pitch / 4);
+            g_bpp    = (int)fb->framebuffer_bpp;
+
+            serial_puts("[lunar] fb=0x");
+            serial_putu((uint64_t)fb->framebuffer_addr);
+            serial_puts(" ");
+            serial_putu((uint64_t)fb->framebuffer_width);
+            serial_puts("x");
+            serial_putu((uint64_t)fb->framebuffer_height);
+            serial_puts(" bpp=");
+            serial_putu((uint64_t)fb->framebuffer_bpp);
+            serial_puts("\r\n");
+            break;
+        }
+        if (tag->type == 0) {
+            break;                              /* 结束标签 */
+        }
+        /* 标签按 8 字节对齐向后推进 */
+        offset += (tag->size + 7) & ~7u;
+        tag = (mb2_tag *)((uint8_t *)info + offset);
+    }
+
+    /* 11.2 若 GRUB 未提供帧缓冲，则回退到 QEMU Bochs VBE 默认线性帧缓冲地址，
+     *      保证内核不会因缺少标签而崩溃（正常 Ubuntu + GRUB 环境不会走到这里）。 */
+    if (g_fb == 0) {
+        serial_puts("[lunar] no fb tag, fallback 0xFD000000\r\n");
+        g_fb     = (uint32_t *)(size_t)0xFD000000;
+        g_width  = 1920;
+        g_height = 1080;
+        g_pitch  = 1920;
+        g_bpp    = 32;
+    }
+
+    /* 11.3 渲染启动加载界面（静态部分 + 加载圈首帧） */
+    draw_loading_screen();
+
+    serial_puts("[lunar] loading screen rendered\r\n");
+
+    /* 11.4 启动动画 3 秒：加载圈旋转 + CPU 秒数递增 */
+    boot_animation(3000);
+
+    /* 11.5 切换到登录界面 */
+    draw_login_screen();
+
+    serial_puts("[lunar] login screen rendered\r\n");
+
+    /* 11.6 初始化 PS/2 控制器（键盘 + 鼠标），并把光标放到屏幕正中 */
+    if (ps2_init()) {
+        serial_puts("[lunar] ps/2 mouse ready\r\n");
+    } else {
+        serial_puts("[lunar] ps/2 mouse not available, cursor static\r\n");
+    }
+    serial_puts("[lunar] ps/2 keyboard polling enabled\r\n");
+
+    cursor_place(g_width / 2, g_height / 2);
+    input_blink_reset();
+
+    /* 11.7 主循环：轮询 8042，处理鼠标移动、点击与键盘输入。
+     *      这里不能用 hlt 挂起——内核没有安装 IDT，IF 关闭且无中断源，
+     *      hlt 会让 CPU 永久停住，鼠标键盘就再也读不到数据了。
+     *      因此只能忙轮询，这是无中断驱动下的必然选择。 */
+    for (;;) {
+        mouse_poll();
+        input_blink_tick();
+    }
+}
