@@ -1323,8 +1323,9 @@ static void draw_login_button(int x, int y, int w, int h, const char *label)
 }
 
 /* 登录页右下角的圆角操作按钮，仅用图形绘制，不依赖外部图标资源。 */
-#define LOGIN_ACTION_SIZE 44
-#define LOGIN_ACTION_GAP  10
+#define LOGIN_ACTION_WIDTH  64
+#define LOGIN_ACTION_HEIGHT 44
+#define LOGIN_ACTION_GAP    10
 
 static void draw_action_line(int x0, int y0, int x1, int y1, uint32_t color)
 {
@@ -1354,14 +1355,16 @@ static void draw_action_line(int x0, int y0, int x1, int y1, uint32_t color)
 
 static void draw_login_action_button(int x, int y, int kind)
 {
-    int cx = x + LOGIN_ACTION_SIZE / 2;
-    int cy = y + LOGIN_ACTION_SIZE / 2;
+    int cx = x + LOGIN_ACTION_WIDTH / 2;
+    int cy = y + LOGIN_ACTION_HEIGHT / 2;
     int dx, dy;
     uint32_t icon = RGB(224, 230, 242);
     uint32_t bg = RGB(40, 44, 58);
 
-    fill_round_rect(x, y, LOGIN_ACTION_SIZE, LOGIN_ACTION_SIZE, 12, bg);
-    draw_round_rect(x, y, LOGIN_ACTION_SIZE, LOGIN_ACTION_SIZE, 12,
+    fill_round_rect(x, y, LOGIN_ACTION_WIDTH, LOGIN_ACTION_HEIGHT,
+                    LOGIN_ACTION_HEIGHT / 2, bg);
+    draw_round_rect(x, y, LOGIN_ACTION_WIDTH, LOGIN_ACTION_HEIGHT,
+                    LOGIN_ACTION_HEIGHT / 2,
                     RGB(74, 80, 98));
 
     if (kind == 0) {
@@ -1455,8 +1458,8 @@ static void draw_login_screen(void)
 
     card_x = cx - card_w / 2;
     card_y = logo_cy + logo / 2 + 150;
-    actions_x = g_width - 24 - 3 * LOGIN_ACTION_SIZE - 2 * LOGIN_ACTION_GAP;
-    actions_y = g_height - LOGIN_ACTION_SIZE - 24;
+    actions_x = g_width - 24 - 3 * LOGIN_ACTION_WIDTH - 2 * LOGIN_ACTION_GAP;
+    actions_y = g_height - LOGIN_ACTION_HEIGHT - 24;
 
     /* 注册热区：密码框 -> I-beam，按钮 -> 手形。
      * 必须在画密码框之前完成，因为 password_box_render 会读取这组坐标。 */
@@ -1469,9 +1472,9 @@ static void draw_login_screen(void)
                       120, 34, "Sign in");
 
     draw_login_action_button(actions_x, actions_y, 0);
-    draw_login_action_button(actions_x + LOGIN_ACTION_SIZE + LOGIN_ACTION_GAP,
+    draw_login_action_button(actions_x + LOGIN_ACTION_WIDTH + LOGIN_ACTION_GAP,
                              actions_y, 1);
-    draw_login_action_button(actions_x + 2 * (LOGIN_ACTION_SIZE + LOGIN_ACTION_GAP),
+    draw_login_action_button(actions_x + 2 * (LOGIN_ACTION_WIDTH + LOGIN_ACTION_GAP),
                              actions_y, 2);
 
     password_box_render();
@@ -1771,9 +1774,9 @@ static int login_action_at(int x, int y)
     int i;
 
     for (i = 0; i < 3; i++) {
-        int action_x = g_actions_x + i * (LOGIN_ACTION_SIZE + LOGIN_ACTION_GAP);
+        int action_x = g_actions_x + i * (LOGIN_ACTION_WIDTH + LOGIN_ACTION_GAP);
         if (inside(x, y, action_x, g_actions_y,
-                   LOGIN_ACTION_SIZE, LOGIN_ACTION_SIZE)) {
+                   LOGIN_ACTION_WIDTH, LOGIN_ACTION_HEIGHT)) {
             return i;
         }
     }
