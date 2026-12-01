@@ -40,6 +40,11 @@ static inline uint8_t inb(uint16_t port)
     return value;
 }
 
+static inline void outw(uint16_t port, uint16_t value)
+{
+    __asm__ __volatile__("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
 /* 初始化 COM1 串口：115200 8N1 */
 static void serial_init(void)
 {
@@ -1317,9 +1322,63 @@ static void draw_login_button(int x, int y, int w, int h, const char *label)
     draw_string_center(label, x + w / 2, y + (h - 16) / 2, RGB(20, 22, 30), 1);
 }
 
+/* 登录页右下角的圆角操作按钮，仅用图形绘制，不依赖外部图标资源。 */
+#define LOGIN_ACTION_SIZE 44
+#define LOGIN_ACTION_GAP  10
+
+static void draw_login_action_button(int x, int y, int kind)
+{
+    int cx = x + LOGIN_ACTION_SIZE / 2;
+    int cy = y + LOGIN_ACTION_SIZE / 2;
+    int dx, dy;
+    uint32_t icon = RGB(224, 230, 242);
+    uint32_t bg = RGB(40, 44, 58);
+
+    fill_round_rect(x, y, LOGIN_ACTION_SIZE, LOGIN_ACTION_SIZE, 12, bg);
+    draw_round_rect(x, y, LOGIN_ACTION_SIZE, LOGIN_ACTION_SIZE, 12,
+                    RGB(74, 80, 98));
+
+    if (kind == 0) {
+        /* Keyboard: outline with a small row of key caps. */
+        draw_round_rect(cx - 10, cy - 7, 20, 14, 3, icon);
+        fill_rect(cx - 6, cy - 3, 3, 2, icon);
+        fill_rect(cx - 1, cy - 3, 3, 2, icon);
+        fill_rect(cx + 4, cy - 3, 3, 2, icon);
+        fill_rect(cx - 6, cy + 1, 3, 2, icon);
+        fill_rect(cx - 1, cy + 1, 8, 2, icon);
+    } else if (kind == 1) {
+        /* Power: a broken circular ring and the vertical power stem. */
+        for (dy = -9; dy <= 9; dy++) {
+            for (dx = -9; dx <= 9; dx++) {
+                int d2 = dx * dx + dy * dy;
+                if (d2 >= 49 && d2 <= 81 &&
+                    !(dy < -5 && dx >= -3 && dx <= 3)) {
+                    put_pixel(cx + dx, cy + dy + 2, icon);
+                }
+            }
+        }
+        fill_rect(cx - 1, cy - 12, 3, 11, icon);
+    } else {
+        /* Restart: circular arrow with an arrowhead at its upper-right end. */
+        for (dy = -9; dy <= 9; dy++) {
+            for (dx = -9; dx <= 9; dx++) {
+                int d2 = dx * dx + dy * dy;
+                if (d2 >= 49 && d2 <= 81 &&
+                    !(dx > 3 && dy < -4)) {
+                    put_pixel(cx + dx, cy + dy, icon);
+                }
+            }
+        }
+        fill_rect(cx + 4, cy - 9, 6, 2, icon);
+        fill_rect(cx + 8, cy - 9, 2, 6, icon);
+        fill_rect(cx + 5, cy - 8, 2, 2, bg);
+    }
+}
+
 /* 热区注册（定义在 10.9，这里先声明） */
 static void login_hotzones(int pwd_x, int pwd_y, int pwd_w, int pwd_h,
-                           int btn_x, int btn_y, int btn_w, int btn_h);
+                           int btn_x, int btn_y, int btn_w, int btn_h,
+                           int actions_x, int actions_y);
 
 /* 密码框重绘（定义在 10.10，这里先声明）
  * 密码框的内容随输入变化，因此不再由本函数直接画死，
@@ -1342,6 +1401,8 @@ static void draw_login_screen(void)
     int card_h;
     int card_x;
     int card_y;
+    int actions_x;
+    int actions_y;
 
     if (logo < 80)  logo = 80;
     if (logo > 150) logo = 150;
@@ -1369,15 +1430,24 @@ static void draw_login_screen(void)
 
     card_x = cx - card_w / 2;
     card_y = logo_cy + logo / 2 + 150;
+    actions_x = g_width - 24 - 3 * LOGIN_ACTION_SIZE - 2 * LOGIN_ACTION_GAP;
+    actions_y = g_height - LOGIN_ACTION_SIZE - 24;
 
     /* 注册热区：密码框 -> I-beam，按钮 -> 手形。
      * 必须在画密码框之前完成，因为 password_box_render 会读取这组坐标。 */
     login_hotzones(card_x, card_y, card_w, card_h,
-                   card_x + card_w - 120, card_y + card_h + 16, 120, 34);
+                   card_x + card_w - 120, card_y + card_h + 16, 120, 34,
+                   actions_x, actions_y);
 
     /* 按钮靠右对齐密码框右边缘，宽 120，与密码框留 16px 间距 */
     draw_login_button(card_x + card_w - 120, card_y + card_h + 16,
                       120, 34, "Sign in");
+
+    draw_login_action_button(actions_x, actions_y, 0);
+    draw_login_action_button(actions_x + LOGIN_ACTION_SIZE + LOGIN_ACTION_GAP,
+                             actions_y, 1);
+    draw_login_action_button(actions_x + 2 * (LOGIN_ACTION_SIZE + LOGIN_ACTION_GAP),
+                             actions_y, 2);
 
     password_box_render();
 
@@ -1655,17 +1725,34 @@ static int ps2_init(void)
  */
 static int g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h;
 static int g_btn_x, g_btn_y, g_btn_w, g_btn_h;
+static int g_actions_x, g_actions_y;
 
 static void login_hotzones(int pwd_x, int pwd_y, int pwd_w, int pwd_h,
-                           int btn_x, int btn_y, int btn_w, int btn_h)
+                           int btn_x, int btn_y, int btn_w, int btn_h,
+                           int actions_x, int actions_y)
 {
     g_pwd_x = pwd_x; g_pwd_y = pwd_y; g_pwd_w = pwd_w; g_pwd_h = pwd_h;
     g_btn_x = btn_x; g_btn_y = btn_y; g_btn_w = btn_w; g_btn_h = btn_h;
+    g_actions_x = actions_x; g_actions_y = actions_y;
 }
 
 static int inside(int x, int y, int rx, int ry, int rw, int rh)
 {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+static int login_action_at(int x, int y)
+{
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        int action_x = g_actions_x + i * (LOGIN_ACTION_SIZE + LOGIN_ACTION_GAP);
+        if (inside(x, y, action_x, g_actions_y,
+                   LOGIN_ACTION_SIZE, LOGIN_ACTION_SIZE)) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 /* 10.9.9 根据光标热点所在区域选择光标形状 */
@@ -1674,7 +1761,8 @@ static int cursor_pick_id(int x, int y)
     if (inside(x, y, g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h)) {
         return CURSOR_IBEAM;
     }
-    if (inside(x, y, g_btn_x, g_btn_y, g_btn_w, g_btn_h)) {
+    if (inside(x, y, g_btn_x, g_btn_y, g_btn_w, g_btn_h) ||
+        login_action_at(x, y) >= 0) {
         return CURSOR_HAND;
     }
     return CURSOR_ARROW;
@@ -2117,6 +2205,42 @@ static void login_submit(void)
     error_render();
 }
 
+/* QEMU/PC 兼容的 ACPI 关机请求；命令成功时虚拟机立即退出。 */
+static void system_power_off(void)
+{
+    serial_puts("[lunar] requesting power off\r\n");
+    outw(0x0604, 0x2000);       /* QEMU ACPI power button */
+    outw(0xB004, 0x2000);       /* Bochs/QEMU legacy power port */
+    outw(0x4004, 0x3400);       /* Older QEMU power port */
+
+    serial_puts("[lunar] power off request was not handled; CPU halted\r\n");
+    for (;;) {
+        __asm__ __volatile__("cli; hlt");
+    }
+}
+
+/* 先尝试 8042 键盘控制器复位，再用 QEMU/PC 的 CF9 reset control。 */
+static void system_restart(void)
+{
+    uint32_t timeout = 1000000;
+
+    serial_puts("[lunar] requesting restart\r\n");
+    while (timeout > 0 && (inb(0x64) & 0x02)) {
+        timeout--;
+    }
+    if (timeout > 0) {
+        outb(0x64, 0xFE);
+    }
+
+    outb(0x0CF9, 0x02);
+    outb(0x0CF9, 0x06);
+
+    serial_puts("[lunar] restart request was not handled; CPU halted\r\n");
+    for (;;) {
+        __asm__ __volatile__("cli; hlt");
+    }
+}
+
 /* 10.10.8 键盘扫描码处理
  *         只做三件事：维护 Shift 状态、丢弃抬键与扩展键、把有效键转成字符。
  *         长按会连续收到 make 码，因此字符自然重复，无需额外实现自动重复。
@@ -2172,6 +2296,8 @@ static void keyboard_handle(uint8_t code)
  */
 static void login_click(int x, int y)
 {
+    int action;
+
     if (inside(x, y, g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h)) {
         if (!g_pwd_focus) {
             g_pwd_focus = 1;
@@ -2179,6 +2305,23 @@ static void login_click(int x, int y)
             g_blink_acc = 0;
             password_box_render();
         }
+        return;
+    }
+
+    action = login_action_at(x, y);
+    if (action == 0) {
+        g_pwd_focus = 1;
+        g_caret_on  = 1;
+        g_blink_acc = 0;
+        password_box_render();
+        return;
+    }
+    if (action == 1) {
+        system_power_off();
+        return;
+    }
+    if (action == 2) {
+        system_restart();
         return;
     }
 
