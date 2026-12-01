@@ -3,3 +3,5 @@ Program/
 
 old/os.iso
 *.img
+*.elf
+*.bin
