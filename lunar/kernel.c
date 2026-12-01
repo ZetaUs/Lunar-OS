@@ -1381,11 +1381,6 @@ static void draw_login_screen(void)
 
     password_box_render();
 
-    /* 10.7.3.6 页脚：与加载界面保持一致的版式 */
-    draw_hline(48, g_height - 62, g_width - 96, RGB(30, 34, 52));
-    draw_string("Lunar OS 1.0", 48, g_height - 48, COLOR_TEXT_MUTE, 1);
-    draw_string("build 20261129", 48, g_height - 28, COLOR_TEXT_MUTE, 1);
-
     /* 光标由 kmain 在初始化鼠标后单独放置，本函数只负责静态画面 */
 }
 
