@@ -1326,6 +1326,32 @@ static void draw_login_button(int x, int y, int w, int h, const char *label)
 #define LOGIN_ACTION_SIZE 44
 #define LOGIN_ACTION_GAP  10
 
+static void draw_action_line(int x0, int y0, int x1, int y1, uint32_t color)
+{
+    int dx = x1 >= x0 ? x1 - x0 : x0 - x1;
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = y1 >= y0 ? y0 - y1 : y1 - y0;
+    int sy = y0 < y1 ? 1 : -1;
+    int error = dx + dy;
+
+    for (;;) {
+        int twice;
+        put_pixel(x0, y0, color);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        twice = 2 * error;
+        if (twice >= dy) {
+            error += dy;
+            x0 += sx;
+        }
+        if (twice <= dx) {
+            error += dx;
+            y0 += sy;
+        }
+    }
+}
+
 static void draw_login_action_button(int x, int y, int kind)
 {
     int cx = x + LOGIN_ACTION_SIZE / 2;
@@ -1339,7 +1365,7 @@ static void draw_login_action_button(int x, int y, int kind)
                     RGB(74, 80, 98));
 
     if (kind == 0) {
-        /* Keyboard: outline with a small row of key caps. */
+        /* 键盘：外框与简化按键。 */
         draw_round_rect(cx - 10, cy - 7, 20, 14, 3, icon);
         fill_rect(cx - 6, cy - 3, 3, 2, icon);
         fill_rect(cx - 1, cy - 3, 3, 2, icon);
@@ -1347,7 +1373,7 @@ static void draw_login_action_button(int x, int y, int kind)
         fill_rect(cx - 6, cy + 1, 3, 2, icon);
         fill_rect(cx - 1, cy + 1, 8, 2, icon);
     } else if (kind == 1) {
-        /* Power: a broken circular ring and the vertical power stem. */
+        /* 关机：留有缺口的圆环与中间竖线。 */
         for (dy = -9; dy <= 9; dy++) {
             for (dx = -9; dx <= 9; dx++) {
                 int d2 = dx * dx + dy * dy;
@@ -1359,19 +1385,18 @@ static void draw_login_action_button(int x, int y, int kind)
         }
         fill_rect(cx - 1, cy - 12, 3, 11, icon);
     } else {
-        /* Restart: circular arrow with an arrowhead at its upper-right end. */
+        /* 重启：在圆弧缺口处补上方向箭头。 */
         for (dy = -9; dy <= 9; dy++) {
             for (dx = -9; dx <= 9; dx++) {
                 int d2 = dx * dx + dy * dy;
                 if (d2 >= 49 && d2 <= 81 &&
-                    !(dx > 3 && dy < -4)) {
+                    !(dx > 4 && dy < -4)) {
                     put_pixel(cx + dx, cy + dy, icon);
                 }
             }
         }
-        fill_rect(cx + 4, cy - 9, 6, 2, icon);
-        fill_rect(cx + 8, cy - 9, 2, 6, icon);
-        fill_rect(cx + 5, cy - 8, 2, 2, bg);
+        draw_action_line(cx + 8, cy - 5, cx + 3, cy - 8, icon);
+        draw_action_line(cx + 8, cy - 5, cx + 8, cy + 1, icon);
     }
 }
 
