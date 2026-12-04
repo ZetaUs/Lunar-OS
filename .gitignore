@@ -6,3 +6,4 @@ old/os.iso
 *.img
 *.elf
 *.bin
+/lunar/hzk_font.h

@@ -32,6 +32,7 @@ ISO      := $(BUILD)/lunar.iso
 BOOT_SRC := boot.asm
 KERN_SRC := kernel.c
 LDS      := kernel.ld
+FONT_HEADER := hzk_font.h
 
 BOOT_OBJ := $(BUILD)/boot.o
 KERN_OBJ := $(BUILD)/kernel.o
@@ -85,7 +86,10 @@ $(BOOT_OBJ): $(BOOT_SRC)
 	@mkdir -p $(BUILD)
 	$(AS) -f elf64 $< -o $@
 
-$(KERN_OBJ): $(KERN_SRC)
+$(FONT_HEADER): ../HZK/ASC48 ../HZK/HZK48 tools/gen_hzk_font.py
+	python3 tools/gen_hzk_font.py
+
+$(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
