@@ -1378,8 +1378,12 @@ static void login_click(int x, int y);
 static void login_submit(void);
 static void input_blink_tick(void);
 static void keyboard_window_render(void);
+static void cursor_suspend(void);
+static void cursor_resume(void);
 
 #define VK_MAX_KEYS 48
+#define VK_WINDOW_BUFFER_WIDTH 960
+#define VK_WINDOW_BUFFER_HEIGHT 560
 
 enum {
     VK_KEY_CHARACTER,
@@ -1405,6 +1409,9 @@ static int g_keyboard_window_h;
 static int g_keyboard_shift;
 static virtual_key g_virtual_keys[VK_MAX_KEYS];
 static int g_virtual_key_count;
+static int g_keyboard_underlay_valid;
+static uint32_t g_keyboard_underlay[
+    VK_WINDOW_BUFFER_WIDTH * VK_WINDOW_BUFFER_HEIGHT];
 
 /* 10.7.3 登录界面整体布局 */
 static void draw_login_screen(void)
@@ -1771,6 +1778,314 @@ static int login_action_at(int x, int y)
     return -1;
 }
 
+static void keyboard_window_bounds(int *x, int *y, int *w, int *h)
+{
+    if (g_keyboard_window_maximized) {
+        *x = 8;
+        *y = 8;
+        *w = g_width - 16;
+        *h = g_height - 16;
+        return;
+    }
+
+    *x = g_keyboard_window_x;
+    *y = g_keyboard_window_y;
+    *w = g_keyboard_window_w;
+    *h = g_keyboard_window_h;
+}
+
+static void virtual_key_draw(int x, int y, int w, int h,
+                             int type, char value, const char *label)
+{
+    uint32_t fill = (type == VK_KEY_SHIFT && g_keyboard_shift)
+                  ? COLOR_BRAND : RGB(246, 247, 250);
+    uint32_t ink = RGB(24, 28, 38);
+
+    if (g_virtual_key_count >= VK_MAX_KEYS) {
+        return;
+    }
+
+    g_virtual_keys[g_virtual_key_count].x = x;
+    g_virtual_keys[g_virtual_key_count].y = y;
+    g_virtual_keys[g_virtual_key_count].w = w;
+    g_virtual_keys[g_virtual_key_count].h = h;
+    g_virtual_keys[g_virtual_key_count].type = type;
+    g_virtual_keys[g_virtual_key_count].value = value;
+    g_virtual_key_count++;
+
+    fill_round_rect(x, y, w, h, 8, fill);
+    draw_round_rect(x, y, w, h, 8, RGB(112, 118, 130));
+    draw_string_center_fit(label, x + w / 2, y + (h - 24) / 2,
+                           ink, 28, w - 8, h - 6);
+}
+
+static void keyboard_window_save_underlay(void)
+{
+    int x, y, w, h, row, col;
+
+    if (g_keyboard_window_maximized || g_keyboard_underlay_valid) {
+        return;
+    }
+
+    keyboard_window_bounds(&x, &y, &w, &h);
+    if (w > VK_WINDOW_BUFFER_WIDTH || h > VK_WINDOW_BUFFER_HEIGHT) {
+        return;
+    }
+    for (row = 0; row < h; row++) {
+        int screen_y = y + row;
+        if (screen_y < 0 || screen_y >= g_height) {
+            continue;
+        }
+        for (col = 0; col < w; col++) {
+            int screen_x = x + col;
+            if (screen_x >= 0 && screen_x < g_width) {
+                g_keyboard_underlay[row * VK_WINDOW_BUFFER_WIDTH + col] =
+                    g_fb[(size_t)screen_y * (size_t)g_pitch + (size_t)screen_x];
+            }
+        }
+    }
+    g_keyboard_underlay_valid = 1;
+}
+
+static void keyboard_window_restore_underlay(void)
+{
+    int x, y, w, h, row, col;
+
+    if (!g_keyboard_underlay_valid) {
+        return;
+    }
+    keyboard_window_bounds(&x, &y, &w, &h);
+    for (row = 0; row < h; row++) {
+        int screen_y = y + row;
+        if (screen_y < 0 || screen_y >= g_height) {
+            continue;
+        }
+        for (col = 0; col < w; col++) {
+            int screen_x = x + col;
+            if (screen_x >= 0 && screen_x < g_width) {
+                g_fb[(size_t)screen_y * (size_t)g_pitch + (size_t)screen_x] =
+                    g_keyboard_underlay[row * VK_WINDOW_BUFFER_WIDTH + col];
+            }
+        }
+    }
+    g_keyboard_underlay_valid = 0;
+}
+
+static void keyboard_window_sync_underlay(int x, int y, int w, int h)
+{
+    int win_x, win_y, win_w, win_h;
+    int x0, y0, x1, y1, px, py;
+
+    if (!g_keyboard_underlay_valid || g_keyboard_window_maximized) {
+        return;
+    }
+    keyboard_window_bounds(&win_x, &win_y, &win_w, &win_h);
+    x0 = x > win_x ? x : win_x;
+    y0 = y > win_y ? y : win_y;
+    x1 = x + w < win_x + win_w ? x + w : win_x + win_w;
+    y1 = y + h < win_y + win_h ? y + h : win_y + win_h;
+
+    for (py = y0; py < y1; py++) {
+        if (py < 0 || py >= g_height) {
+            continue;
+        }
+        for (px = x0; px < x1; px++) {
+            if (px >= 0 && px < g_width) {
+                g_keyboard_underlay[(py - win_y) * VK_WINDOW_BUFFER_WIDTH +
+                                    (px - win_x)] =
+                    g_fb[(size_t)py * (size_t)g_pitch + (size_t)px];
+            }
+        }
+    }
+}
+
+static void keyboard_window_render(void)
+{
+    static const char digits[] = "1234567890";
+    static const char row_qwerty[] = "QWERTYUIOP";
+    static const char row_home[] = "ASDFGHJKL";
+    static const char row_bottom[] = "ZXCVBNM";
+    int x, y, w, h;
+    int content_x, content_w, key_w, key_h, gap = 8;
+    int row_y, i, total_w, start_x;
+    int ctrl_w = 46, ctrl_h = 34, ctrl_gap = 8;
+    int ctrl_y;
+    int ctrl_x;
+    uint32_t black = RGB(8, 8, 8);
+    uint32_t white = RGB(255, 255, 255);
+
+    if (!g_keyboard_window_visible || g_keyboard_window_minimized) {
+        g_virtual_key_count = 0;
+        return;
+    }
+
+    keyboard_window_bounds(&x, &y, &w, &h);
+    if (w < 1 || h < 1) {
+        return;
+    }
+
+    keyboard_window_save_underlay();
+
+    fill_round_rect(x, y, w, h, 34, black);
+    if (w > 12 && h > 12) {
+        fill_round_rect(x + 6, y + 6, w - 12, h - 12, 28, white);
+    }
+
+    draw_string("屏幕键盘", x + 28, y + 15, black, 26);
+
+    ctrl_y = y + 16;
+    ctrl_x = x + w - 16 - 3 * ctrl_w - 2 * ctrl_gap;
+
+    fill_round_rect(ctrl_x, ctrl_y, ctrl_w, ctrl_h, ctrl_h / 2, black);
+    draw_hline(ctrl_x + 14, ctrl_y + ctrl_h / 2, 18, white);
+
+    fill_round_rect(ctrl_x + ctrl_w + ctrl_gap, ctrl_y, ctrl_w, ctrl_h,
+                    ctrl_h / 2, black);
+    draw_round_rect_thick(ctrl_x + ctrl_w + ctrl_gap + 15, ctrl_y + 9,
+                          16, 16, 1, 2, white);
+
+    fill_round_rect(ctrl_x + 2 * (ctrl_w + ctrl_gap), ctrl_y,
+                    ctrl_w, ctrl_h, ctrl_h / 2, RGB(232, 24, 34));
+    draw_action_line(ctrl_x + 2 * (ctrl_w + ctrl_gap) + 15,
+                     ctrl_y + 10,
+                     ctrl_x + 2 * (ctrl_w + ctrl_gap) + 31,
+                     ctrl_y + 24, white);
+    draw_action_line(ctrl_x + 2 * (ctrl_w + ctrl_gap) + 31,
+                     ctrl_y + 10,
+                     ctrl_x + 2 * (ctrl_w + ctrl_gap) + 15,
+                     ctrl_y + 24, white);
+
+    content_x = x + 28;
+    content_w = w - 56;
+    key_w = (content_w - 9 * gap) / 10;
+    if (key_w < 18) {
+        key_w = 18;
+    }
+    key_h = (h - 130 - 4 * gap) / 5;
+    if (key_h > 58) {
+        key_h = 58;
+    }
+    if (key_h < 28) {
+        key_h = 28;
+    }
+    row_y = y + 88;
+    g_virtual_key_count = 0;
+
+    total_w = 10 * key_w + 9 * gap;
+    start_x = x + (w - total_w) / 2;
+    for (i = 0; i < 10; i++) {
+        char label[2];
+        label[0] = digits[i];
+        label[1] = 0;
+        virtual_key_draw(start_x + i * (key_w + gap), row_y,
+                         key_w, key_h, VK_KEY_CHARACTER, digits[i], label);
+    }
+
+    row_y += key_h + gap;
+    for (i = 0; i < 10; i++) {
+        char label[2];
+        label[0] = row_qwerty[i];
+        label[1] = 0;
+        virtual_key_draw(start_x + i * (key_w + gap), row_y,
+                         key_w, key_h, VK_KEY_CHARACTER, row_qwerty[i], label);
+    }
+
+    row_y += key_h + gap;
+    total_w = 9 * key_w + 8 * gap;
+    start_x = x + (w - total_w) / 2;
+    for (i = 0; i < 9; i++) {
+        char label[2];
+        label[0] = row_home[i];
+        label[1] = 0;
+        virtual_key_draw(start_x + i * (key_w + gap), row_y,
+                         key_w, key_h, VK_KEY_CHARACTER, row_home[i], label);
+    }
+
+    row_y += key_h + gap;
+    total_w = 7 * key_w + 6 * gap + gap + 2 * key_w;
+    start_x = x + (w - total_w) / 2;
+    for (i = 0; i < 7; i++) {
+        char label[2];
+        label[0] = row_bottom[i];
+        label[1] = 0;
+        virtual_key_draw(start_x + i * (key_w + gap), row_y,
+                         key_w, key_h, VK_KEY_CHARACTER, row_bottom[i], label);
+    }
+    virtual_key_draw(start_x + 7 * (key_w + gap), row_y,
+                     2 * key_w, key_h, VK_KEY_BACKSPACE, 0, "Bksp");
+
+    row_y += key_h + gap;
+    total_w = 2 * key_w + 4 * key_w + 2 * key_w + 2 * gap;
+    start_x = x + (w - total_w) / 2;
+    virtual_key_draw(start_x, row_y, 2 * key_w, key_h,
+                     VK_KEY_SHIFT, 0, "Shift");
+    virtual_key_draw(start_x + 2 * key_w + gap, row_y, 4 * key_w, key_h,
+                     VK_KEY_CHARACTER, ' ', "Space");
+    virtual_key_draw(start_x + 6 * key_w + 2 * gap, row_y, 2 * key_w, key_h,
+                     VK_KEY_ENTER, 0, "Enter");
+}
+
+static int keyboard_window_control_at(int x, int y)
+{
+    int win_x, win_y, win_w, win_h;
+    int ctrl_x, ctrl_y;
+    int ctrl_w = 46, ctrl_h = 34, gap = 8;
+    int i;
+
+    if (!g_keyboard_window_visible || g_keyboard_window_minimized) {
+        return -1;
+    }
+
+    keyboard_window_bounds(&win_x, &win_y, &win_w, &win_h);
+    ctrl_y = win_y + 16;
+    ctrl_x = win_x + win_w - 16 - 3 * ctrl_w - 2 * gap;
+    for (i = 0; i < 3; i++) {
+        if (inside(x, y, ctrl_x + i * (ctrl_w + gap), ctrl_y,
+                   ctrl_w, ctrl_h)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int keyboard_window_key_at(int x, int y)
+{
+    int i;
+
+    for (i = 0; i < g_virtual_key_count; i++) {
+        virtual_key *key = &g_virtual_keys[i];
+        if (inside(x, y, key->x, key->y, key->w, key->h)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void keyboard_window_drag_by(int dx, int dy)
+{
+    int max_x, max_y;
+
+    if (!g_keyboard_window_dragging || g_keyboard_window_maximized) {
+        return;
+    }
+
+    cursor_suspend();
+    keyboard_window_restore_underlay();
+
+    max_x = g_width - g_keyboard_window_w;
+    max_y = g_height - g_keyboard_window_h;
+    g_keyboard_window_x += dx;
+    g_keyboard_window_y += dy;
+    if (g_keyboard_window_x < 0) g_keyboard_window_x = 0;
+    if (g_keyboard_window_y < 0) g_keyboard_window_y = 0;
+    if (g_keyboard_window_x > max_x) g_keyboard_window_x = max_x;
+    if (g_keyboard_window_y > max_y) g_keyboard_window_y = max_y;
+
+    keyboard_window_save_underlay();
+    keyboard_window_render();
+    cursor_resume();
+}
+
 /* 10.9.9 根据光标热点所在区域选择光标形状 */
 static int cursor_pick_id(int x, int y)
 {
@@ -1779,6 +2094,10 @@ static int cursor_pick_id(int x, int y)
     }
     if (inside(x, y, g_btn_x, g_btn_y, g_btn_w, g_btn_h) ||
         login_action_at(x, y) >= 0) {
+        return CURSOR_HAND;
+    }
+    if (keyboard_window_control_at(x, y) >= 0 ||
+        keyboard_window_key_at(x, y) >= 0) {
         return CURSOR_HAND;
     }
     return CURSOR_ARROW;
@@ -1959,6 +2278,9 @@ static void mouse_poll(void)
             /* PS/2 的 Y 正方向是「向上」，屏幕坐标是「向下」，所以取反 */
             if (dx != 0 || dy != 0) {
                 cursor_move(dx, -dy);
+                if (g_keyboard_window_dragging && (flags & 0x01)) {
+                    keyboard_window_drag_by(dx, -dy);
+                }
             }
 
             /* 左键只在「按下沿」触发一次，避免按住时连续触发。
@@ -1968,6 +2290,9 @@ static void mouse_poll(void)
 
                 if (pressed && !g_mouse_left) {
                     login_click(g_cur_x, g_cur_y);
+                }
+                if (!pressed && g_mouse_left) {
+                    g_keyboard_window_dragging = 0;
                 }
                 g_mouse_left = pressed;
             }
@@ -2100,6 +2425,11 @@ static void password_box_render(void)
         fill_rect(caret_x(), ty, 2, 16, COLOR_TEXT);
     }
 
+    keyboard_window_sync_underlay(g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h);
+    if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
+        keyboard_window_render();
+    }
+
     cursor_resume();
 }
 
@@ -2133,6 +2463,10 @@ static void error_render(void)
     if (g_login_error) {
         draw_string_center("密码错误，请重试",
                            cx, y, COLOR_DANGER, 18);
+    }
+    keyboard_window_sync_underlay(x, y - 3, ERROR_W, ERROR_H + 6);
+    if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
+        keyboard_window_render();
     }
 
     cursor_resume();
