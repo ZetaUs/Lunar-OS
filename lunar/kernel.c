@@ -210,7 +210,7 @@ static int       g_bpp;         /* 每像素位数（帧缓冲标签原样记录
 #define COLOR_TEXT          RGB(236, 238, 244)   /* 主文本亮白 */
 #define COLOR_TEXT_DIM      RGB(150, 156, 170)   /* 次要文本中灰 */
 #define COLOR_TEXT_LIGHT    RGB(255, 255, 255)   /* 纯白（大标题） */
-#define COLOR_TEXT_MUTE     RGB(96, 102, 118)    /* 页脚极弱灰 */
+#define COLOR_TEXT_MUTE     RGB(150, 158, 176)   /* 次要文字灰，保持深色背景上的可读性 */
 #define COLOR_BRAND         RGB(0xC8, 0xD6, 0x09) /* 品牌主色：logo 顶部黄绿 */
 #define COLOR_BRAND_WARM    RGB(0xD5, 0xAD, 0x08) /* 品牌暖色：logo 底部橙金 */
 #define COLOR_GLOW          RGB(0xCC, 0xC4, 0x12) /* 光晕色（低透明度叠加） */
@@ -616,12 +616,32 @@ static void draw_bitmap_glyph(const uint8_t *glyph, int source_width,
     }
 
     for (row = 0; row < target_height; row++) {
-        int source_row = row * 48 / target_height;
-        for (col = 0; col < target_width; col++) {
-            int source_col = col * source_width / target_width;
-            uint8_t bits = glyph[source_row * bytes_per_row + source_col / 8];
+        int source_y0 = row * 48 / target_height;
+        int source_y1 = (row + 1) * 48 / target_height;
 
-            if (bits & (0x80 >> (source_col & 7))) {
+        if (source_y1 <= source_y0) {
+            source_y1 = source_y0 + 1;
+        }
+        for (col = 0; col < target_width; col++) {
+            int source_x0 = col * source_width / target_width;
+            int source_x1 = (col + 1) * source_width / target_width;
+            int source_y, source_x;
+            int ink = 0;
+
+            if (source_x1 <= source_x0) {
+                source_x1 = source_x0 + 1;
+            }
+            for (source_y = source_y0; source_y < source_y1 && !ink; source_y++) {
+                for (source_x = source_x0; source_x < source_x1; source_x++) {
+                    uint8_t bits =
+                        glyph[source_y * bytes_per_row + source_x / 8];
+                    if (bits & (0x80 >> (source_x & 7))) {
+                        ink = 1;
+                        break;
+                    }
+                }
+            }
+            if (ink) {
                 put_pixel(x + col, y + row, color);
             }
         }
