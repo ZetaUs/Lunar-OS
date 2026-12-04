@@ -1377,6 +1377,34 @@ static void keyboard_handle(uint8_t code);
 static void login_click(int x, int y);
 static void login_submit(void);
 static void input_blink_tick(void);
+static void keyboard_window_render(void);
+
+#define VK_MAX_KEYS 48
+
+enum {
+    VK_KEY_CHARACTER,
+    VK_KEY_BACKSPACE,
+    VK_KEY_ENTER,
+    VK_KEY_SHIFT
+};
+
+typedef struct {
+    int x, y, w, h;
+    int type;
+    char value;
+} virtual_key;
+
+static int g_keyboard_window_visible;
+static int g_keyboard_window_minimized;
+static int g_keyboard_window_maximized;
+static int g_keyboard_window_dragging;
+static int g_keyboard_window_x;
+static int g_keyboard_window_y;
+static int g_keyboard_window_w;
+static int g_keyboard_window_h;
+static int g_keyboard_shift;
+static virtual_key g_virtual_keys[VK_MAX_KEYS];
+static int g_virtual_key_count;
 
 /* 10.7.3 登录界面整体布局 */
 static void draw_login_screen(void)
