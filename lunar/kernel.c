@@ -1322,6 +1322,7 @@ static void password_box_render(void);
 
 /* 输入模块回调（定义在 10.10，鼠标轮询负责把事件分发进来） */
 static void keyboard_handle(uint8_t code);
+static void keyboard_led_update(void);
 static void login_click(int x, int y);
 static void login_submit(void);
 static void input_blink_tick(void);
@@ -1348,7 +1349,8 @@ enum {
     VK_KEY_ENTER,
     VK_KEY_SHIFT,
     VK_KEY_CAPS_LOCK,
-    VK_KEY_NUM_LOCK
+    VK_KEY_NUM_LOCK,
+    VK_KEY_SCROLL_LOCK
 };
 
 typedef struct {
@@ -1368,6 +1370,7 @@ static int g_keyboard_window_h;
 static int g_keyboard_shift;
 static int g_keyboard_caps_lock;
 static int g_keyboard_num_lock;
+static int g_keyboard_scroll_lock;
 static virtual_key g_virtual_keys[VK_MAX_KEYS];
 static int g_virtual_key_count;
 static int g_keyboard_underlay_valid;
@@ -1439,16 +1442,15 @@ static int bm32_decode_codepoint(const char *encoded, uint32_t *codepoint)
     return BM32_WIDTH;
 }
 
-static int bm32_decode_record(const char *encoded, char *output, int capacity)
+static int bm32_string_width(const char *encoded, int font_height)
 {
-    int length = 0;
+    int width = 0;
 
-    if (encoded == 0 || output == 0 || capacity < 1) {
+    if (encoded == 0) {
         return -1;
     }
     while (*encoded != 0) {
         uint32_t cp;
-        int bytes;
 
         if (bm32_decode_codepoint(encoded, &cp) < 0) {
             return -1;
@@ -1460,26 +1462,86 @@ static int bm32_decode_record(const char *encoded, char *output, int capacity)
         if (cp == 0) {
             return -1;
         }
+        width += (cp < 127 || hzk_glyph_index(cp) < 0
+                  ? 24 * font_height / 48 : font_height);
+    }
+    return width;
+}
 
-        bytes = cp <= 0x7F ? 1 : (cp <= 0x7FF ? 2 : (cp <= 0xFFFF ? 3 : 4));
-        if (length + bytes >= capacity) {
+static int bm32_draw_string(const char *encoded, int x, int y,
+                            uint32_t color, int font_height)
+{
+    int start = x;
+
+    while (*encoded != 0) {
+        uint32_t cp;
+
+        if (bm32_decode_codepoint(encoded, &cp) < 0) {
             return -1;
         }
-        if (bytes == 1) {
-            output[length++] = (char)cp;
-        } else if (bytes == 2) {
-            output[length++] = (char)(0xC0 | (cp >> 6));
-            output[length++] = (char)(0x80 | (cp & 0x3F));
-        } else if (bytes == 3) {
-            output[length++] = (char)(0xE0 | (cp >> 12));
-            output[length++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            output[length++] = (char)(0x80 | (cp & 0x3F));
-        } else {
-            output[length++] = (char)(0xF0 | (cp >> 18));
-            output[length++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-            output[length++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            output[length++] = (char)(0x80 | (cp & 0x3F));
+        encoded += BM32_WIDTH;
+        if (cp == '\\') {
+            break;
         }
+        if (cp == 0) {
+            return -1;
+        }
+        x += draw_codepoint(cp, x, y, color, font_height);
+    }
+    return x - start;
+}
+
+static int bm32_draw_string_center_fit(const char *encoded, int cx, int y,
+                                       uint32_t color, int max_height,
+                                       int max_width, int available_height)
+{
+    int font_height = normalized_font_height(max_height);
+    int width;
+
+    while (font_height > 16) {
+        width = bm32_string_width(encoded, font_height);
+        if (width < 0) {
+            return -1;
+        }
+        if (width <= max_width && font_height <= available_height) {
+            break;
+        }
+        font_height--;
+    }
+
+    width = bm32_string_width(encoded, font_height);
+    if (width < 0) {
+        return -1;
+    }
+    if (bm32_draw_string(encoded, cx - width / 2, y,
+                         color, font_height) < 0) {
+        return -1;
+    }
+    return width;
+}
+
+static int bm32_decode_ascii_record(const char *encoded, char *output,
+                                    int capacity)
+{
+    int length = 0;
+
+    if (encoded == 0 || output == 0 || capacity < 1) {
+        return -1;
+    }
+    while (*encoded != 0) {
+        uint32_t cp;
+
+        if (bm32_decode_codepoint(encoded, &cp) < 0) {
+            return -1;
+        }
+        encoded += BM32_WIDTH;
+        if (cp == '\\') {
+            break;
+        }
+        if (cp == 0 || cp > 0x7F || length >= capacity - 1) {
+            return -1;
+        }
+        output[length++] = (char)cp;
     }
     output[length] = 0;
     return length;
@@ -1488,7 +1550,6 @@ static int bm32_decode_record(const char *encoded, char *output, int capacity)
 /* 10.7.3 登录界面整体布局 */
 static void draw_login_screen(void)
 {
-    char username[64];
     int cx      = g_width / 2;
     int logo    = g_height / 9;
     int logo_cy = (g_height * 30) / 100;
@@ -1498,14 +1559,6 @@ static void draw_login_screen(void)
     int card_y;
     int actions_x;
     int actions_y;
-
-    if (bm32_decode_record(k_users_oas_bm32,
-                           username, sizeof(username)) < 0) {
-        serial_puts("[lunar] invalid BM32 username record\r\n");
-        for (;;) {
-            __asm__ __volatile__("cli; hlt");
-        }
-    }
 
     if (logo < 80)  logo = 80;
     if (logo > 150) logo = 150;
@@ -1518,8 +1571,15 @@ static void draw_login_screen(void)
     draw_logo(cx, logo_cy, logo);
 
     /* 10.7.3.3 用户名来自 BM32 编码的 USERS.OAS 默认记录。 */
-    draw_string_center_fit(username, cx, logo_cy + logo / 2 + 44,
-                           COLOR_TEXT_LIGHT, 48, g_width - 96, 48);
+    if (bm32_draw_string_center_fit(k_users_oas_bm32, cx,
+                                    logo_cy + logo / 2 + 44,
+                                    COLOR_TEXT_LIGHT, 48,
+                                    g_width - 96, 48) < 0) {
+        serial_puts("[lunar] invalid BM32 username record\r\n");
+        for (;;) {
+            __asm__ __volatile__("cli; hlt");
+        }
+    }
 
     /* 10.7.3.4 密码框与登录按钮
      *        宽度随屏宽自适应，但限制在 320~420 之间，
@@ -1819,6 +1879,84 @@ static int ps2_init(void)
     return 1;
 }
 
+enum {
+    KEYBOARD_LED_IDLE,
+    KEYBOARD_LED_WAIT_COMMAND_ACK,
+    KEYBOARD_LED_WAIT_VALUE_ACK
+};
+
+static int g_keyboard_led_phase;
+static int g_keyboard_led_retries;
+static uint8_t g_keyboard_led_last_byte;
+static uint8_t g_keyboard_led_sent_mask;
+
+static uint8_t keyboard_led_mask(void)
+{
+    return (uint8_t)((g_keyboard_scroll_lock ? 0x01 : 0) |
+                     (g_keyboard_num_lock ? 0x02 : 0) |
+                     (g_keyboard_caps_lock ? 0x04 : 0));
+}
+
+static int keyboard_led_send(uint8_t value)
+{
+    if (!ps2_wait_write()) {
+        serial_puts("[lunar] keyboard LED command timed out\r\n");
+        return 0;
+    }
+    outb(PS2_DATA, value);
+    g_keyboard_led_last_byte = value;
+    return 1;
+}
+
+static void keyboard_led_update(void)
+{
+    if (g_keyboard_led_phase != KEYBOARD_LED_IDLE) {
+        return;
+    }
+    if (!keyboard_led_send(0xED)) {
+        return;
+    }
+    g_keyboard_led_phase = KEYBOARD_LED_WAIT_COMMAND_ACK;
+    g_keyboard_led_retries = 0;
+}
+
+static void keyboard_led_handle_ack(void)
+{
+    if (g_keyboard_led_phase == KEYBOARD_LED_WAIT_COMMAND_ACK) {
+        g_keyboard_led_sent_mask = keyboard_led_mask();
+        if (keyboard_led_send(g_keyboard_led_sent_mask)) {
+            g_keyboard_led_phase = KEYBOARD_LED_WAIT_VALUE_ACK;
+            g_keyboard_led_retries = 0;
+        } else {
+            g_keyboard_led_phase = KEYBOARD_LED_IDLE;
+        }
+    } else if (g_keyboard_led_phase == KEYBOARD_LED_WAIT_VALUE_ACK) {
+        g_keyboard_led_phase = KEYBOARD_LED_IDLE;
+        g_keyboard_led_retries = 0;
+        if (g_keyboard_led_sent_mask != keyboard_led_mask()) {
+            keyboard_led_update();
+        }
+    }
+}
+
+static void keyboard_led_handle_resend(void)
+{
+    if (g_keyboard_led_phase == KEYBOARD_LED_IDLE) {
+        return;
+    }
+    if (g_keyboard_led_retries >= 3) {
+        serial_puts("[lunar] keyboard rejected LED command\r\n");
+        g_keyboard_led_phase = KEYBOARD_LED_IDLE;
+        g_keyboard_led_retries = 0;
+        return;
+    }
+    g_keyboard_led_retries++;
+    if (!keyboard_led_send(g_keyboard_led_last_byte)) {
+        g_keyboard_led_phase = KEYBOARD_LED_IDLE;
+        g_keyboard_led_retries = 0;
+    }
+}
+
 /* 10.9.8 登录界面热区（用于切换光标形状）
  *        与 draw_login_screen 中的布局保持一致：
  *          密码框 -> I-beam
@@ -1878,7 +2016,8 @@ static void virtual_key_draw(int x, int y, int w, int h,
 {
     int active = (type == VK_KEY_SHIFT && g_keyboard_shift) ||
                  (type == VK_KEY_CAPS_LOCK && g_keyboard_caps_lock) ||
-                 (type == VK_KEY_NUM_LOCK && g_keyboard_num_lock);
+                 (type == VK_KEY_NUM_LOCK && g_keyboard_num_lock) ||
+                 (type == VK_KEY_SCROLL_LOCK && g_keyboard_scroll_lock);
     uint32_t fill = active ? COLOR_BRAND : RGB(246, 247, 250);
     uint32_t ink = RGB(24, 28, 38);
 
@@ -2137,18 +2276,21 @@ static void keyboard_window_render(void)
                      2 * key_w, key_h, VK_KEY_BACKSPACE, 0, "Bksp");
 
     row_y += key_h + gap;
-    total_w = 10 * key_w + 4 * gap;
+    total_w = 10 * key_w + 5 * gap;
     start_x = x + (w - total_w) / 2;
     virtual_key_draw(start_x, row_y, key_w, key_h,
                      VK_KEY_NUM_LOCK, 0, "Num");
     virtual_key_draw(start_x + key_w + gap, row_y, key_w, key_h,
                      VK_KEY_CAPS_LOCK, 0, "Caps");
-    virtual_key_draw(start_x + 2 * (key_w + gap), row_y, 2 * key_w, key_h,
+    virtual_key_draw(start_x + 2 * (key_w + gap), row_y, key_w, key_h,
+                     VK_KEY_SCROLL_LOCK, 0, "Scroll");
+    virtual_key_draw(start_x + 3 * (key_w + gap), row_y,
+                     2 * key_w, key_h,
                      VK_KEY_SHIFT, 0, "Shift");
-    virtual_key_draw(start_x + 4 * key_w + 3 * gap, row_y,
-                     4 * key_w, key_h,
+    virtual_key_draw(start_x + 5 * key_w + 4 * gap, row_y,
+                     3 * key_w, key_h,
                      VK_KEY_CHARACTER, ' ', "Space");
-    virtual_key_draw(start_x + 8 * key_w + 4 * gap, row_y,
+    virtual_key_draw(start_x + 8 * key_w + 5 * gap, row_y,
                      2 * key_w, key_h,
                      VK_KEY_ENTER, 0, "Enter");
 
@@ -2209,6 +2351,10 @@ static int keyboard_window_key_at(int x, int y)
 {
     int i;
 
+    if (!g_keyboard_window_visible || g_keyboard_window_minimized) {
+        return -1;
+    }
+
     for (i = 0; i < g_virtual_key_count; i++) {
         virtual_key *key = &g_virtual_keys[i];
         if (inside(x, y, key->x, key->y, key->w, key->h)) {
@@ -2221,7 +2367,7 @@ static int keyboard_window_key_at(int x, int y)
 static void keyboard_window_drag_by(int dx, int dy)
 {
     int old_x, old_y, new_x, new_y, w, h;
-    int move_x, move_y, max_x, max_y;
+    int move_x, move_y, min_move_x, max_move_x, min_move_y, max_move_y;
     int old_overlap_x0, old_overlap_x1, old_overlap_y0, old_overlap_y1;
     int new_overlap_x0, new_overlap_x1, new_overlap_y0, new_overlap_y1;
     int overlap_w, overlap_h;
@@ -2238,24 +2384,33 @@ static void keyboard_window_drag_by(int dx, int dy)
     w = g_keyboard_window_w;
     h = g_keyboard_window_h;
 
-    max_x = g_width - w;
-    max_y = g_height - h;
-    new_x = old_x + dx;
-    new_y = old_y + dy;
-    if (new_x < 0) new_x = 0;
-    if (new_y < 0) new_y = 0;
-    if (new_x > max_x) new_x = max_x;
-    if (new_y > max_y) new_y = max_y;
-    move_x = new_x - old_x;
-    move_y = new_y - old_y;
+    min_move_x = -old_x;
+    max_move_x = g_width - w - old_x;
+    min_move_y = -old_y;
+    max_move_y = g_height - h - old_y;
+
+    if (-g_cur_x > min_move_x) min_move_x = -g_cur_x;
+    if (g_width - 1 - g_cur_x < max_move_x) {
+        max_move_x = g_width - 1 - g_cur_x;
+    }
+    if (-g_cur_y > min_move_y) min_move_y = -g_cur_y;
+    if (g_height - 1 - g_cur_y < max_move_y) {
+        max_move_y = g_height - 1 - g_cur_y;
+    }
+
+    move_x = dx;
+    move_y = dy;
+    if (move_x < min_move_x) move_x = min_move_x;
+    if (move_x > max_move_x) move_x = max_move_x;
+    if (move_y < min_move_y) move_y = min_move_y;
+    if (move_y > max_move_y) move_y = max_move_y;
+
+    new_x = old_x + move_x;
+    new_y = old_y + move_y;
 
     cursor_suspend();
-    new_cur_x = g_cur_x + dx;
-    new_cur_y = g_cur_y + dy;
-    if (new_cur_x < 0) new_cur_x = 0;
-    if (new_cur_y < 0) new_cur_y = 0;
-    if (new_cur_x >= g_width) new_cur_x = g_width - 1;
-    if (new_cur_y >= g_height) new_cur_y = g_height - 1;
+    new_cur_x = g_cur_x + move_x;
+    new_cur_y = g_cur_y + move_y;
     g_cur_x = new_cur_x;
     g_cur_y = new_cur_y;
 
@@ -2514,7 +2669,9 @@ static void keyboard_window_close(void)
     g_keyboard_window_minimized = 0;
     g_keyboard_window_maximized = 0;
     g_keyboard_window_dragging = 0;
+    g_virtual_key_count = 0;
     g_keyboard_underlay_valid = 0;
+    password_box_render();
     cursor_resume();
 }
 
@@ -2529,7 +2686,9 @@ static void keyboard_window_minimize(void)
     }
     g_keyboard_window_minimized = 1;
     g_keyboard_window_dragging = 0;
+    g_virtual_key_count = 0;
     g_keyboard_underlay_valid = 0;
+    password_box_render();
     cursor_resume();
 }
 
@@ -2582,11 +2741,19 @@ static void keyboard_window_virtual_key_press(int index)
     }
     if (key->type == VK_KEY_CAPS_LOCK) {
         g_keyboard_caps_lock = !g_keyboard_caps_lock;
+        keyboard_led_update();
         keyboard_window_refresh_if_visible();
         return;
     }
     if (key->type == VK_KEY_NUM_LOCK) {
         g_keyboard_num_lock = !g_keyboard_num_lock;
+        keyboard_led_update();
+        keyboard_window_refresh_if_visible();
+        return;
+    }
+    if (key->type == VK_KEY_SCROLL_LOCK) {
+        g_keyboard_scroll_lock = !g_keyboard_scroll_lock;
+        keyboard_led_update();
         keyboard_window_refresh_if_visible();
         return;
     }
@@ -2840,7 +3007,7 @@ static void mouse_poll(void)
  * 10.10 键盘输入与密码框状态
  *       键盘同样通过轮询 8042 控制器读取，不安装任何中断。
  *       使用 PS/2 set 1 扫描码：低 7 位是键码，bit7 置位表示「抬起」。
- *       0xE0 是扩展键前缀（方向键、小键盘除号等），本系统暂时忽略这些键。
+ *         0xE0 是扩展键前缀（方向键、小键盘除号等），部分扩展键暂时忽略。
  *
  *       状态机只有两个：焦点（是否可输入）与光标可见性（闪烁相位）。
  *       任何状态变化都走 password_box_render() 整块重绘，
@@ -2857,6 +3024,7 @@ static int      g_key_shift;            /* 左右 Shift 是否按下 */
 static int      g_key_ext;              /* 上一个字节是 0xE0 扩展前缀 */
 static int      g_key_caps_down;
 static int      g_key_num_down;
+static int      g_key_scroll_down;
 
 static uint16_t g_blink_prev;           /* 上次读到的 PIT 计数 */
 
@@ -2864,11 +3032,12 @@ static uint16_t g_blink_prev;           /* 上次读到的 PIT 计数 */
  *         POWSSD.OAS 与 USERS.OAS 使用 BM32：每个 Unicode 码点固定编码为
  *         五个 RFC 4648 Base32 字符；记录分隔符反斜杠也按普通码点编码。
  *         文件中不保存 UTF-8 字节。内核尚无文件系统，当前使用上方内嵌的
- *         BM32 默认记录；解码后仅在内存中转换为渲染所需的 UTF-8 字节。
+ *         BM32 默认记录；用户名直接按 Unicode 码点绘制，密码记录限 ASCII。
  */
 static int password_record(char *out, int capacity)
 {
-    int length = bm32_decode_record(k_powssd_oas_bm32, out, capacity);
+    int length = bm32_decode_ascii_record(k_powssd_oas_bm32,
+                                          out, capacity);
 
     if (length < 0) {
         serial_puts("[lunar] invalid BM32 password record\r\n");
@@ -2939,6 +3108,7 @@ static void password_box_render(void)
 
     cursor_suspend();
 
+    background_rect(g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h);
     draw_password_box(g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h, hint, g_pwd_focus);
 
     ty = caret_y();
@@ -3121,6 +3291,18 @@ static void keyboard_handle(uint8_t code)
 {
     uint8_t make;
 
+    if (code == 0xFA) {
+        keyboard_led_handle_ack();
+        return;
+    }
+    if (code == 0xFE) {
+        keyboard_led_handle_resend();
+        return;
+    }
+    if (code == 0xEE) {             /* Echo，不是按键 */
+        return;
+    }
+
     if (code == 0xE0) {             /* 扩展键前缀，下一字节属于扩展键 */
         g_key_ext = 1;
         return;
@@ -3134,9 +3316,6 @@ static void keyboard_handle(uint8_t code)
         }
         return;
     }
-    if (code == 0xFA || code == 0xEE) {   /* ACK / Echo，不是按键 */
-        return;
-    }
 
     if (code & 0x80) {              /* bit7 = 抬键 */
         make = (uint8_t)(code & 0x7F);
@@ -3146,6 +3325,8 @@ static void keyboard_handle(uint8_t code)
             g_key_caps_down = 0;
         } else if (make == 0x45) {
             g_key_num_down = 0;
+        } else if (make == 0x46) {
+            g_key_scroll_down = 0;
         }
         return;
     }
@@ -3157,6 +3338,7 @@ static void keyboard_handle(uint8_t code)
     if (code == 0x3A) {             /* Caps Lock：长按重复 make 码只切换一次 */
         if (!g_key_caps_down) {
             g_keyboard_caps_lock = !g_keyboard_caps_lock;
+            keyboard_led_update();
             keyboard_window_refresh_if_visible();
         }
         g_key_caps_down = 1;
@@ -3165,9 +3347,19 @@ static void keyboard_handle(uint8_t code)
     if (code == 0x45) {             /* Num Lock */
         if (!g_key_num_down) {
             g_keyboard_num_lock = !g_keyboard_num_lock;
+            keyboard_led_update();
             keyboard_window_refresh_if_visible();
         }
         g_key_num_down = 1;
+        return;
+    }
+    if (code == 0x46) {             /* Scroll Lock */
+        if (!g_key_scroll_down) {
+            g_keyboard_scroll_lock = !g_keyboard_scroll_lock;
+            keyboard_led_update();
+            keyboard_window_refresh_if_visible();
+        }
+        g_key_scroll_down = 1;
         return;
     }
     if (code == 0x37) {             /* 小键盘 * */
@@ -3249,7 +3441,7 @@ static void login_click(int x, int y)
     int control;
     int key_index;
 
-    if (g_keyboard_window_visible) {
+    if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
         control = keyboard_window_control_at(x, y);
         if (control >= 0) {
             if (control == 0) {
@@ -3430,11 +3622,13 @@ void kmain(uint32_t mb_info_addr)
     g_keyboard_window_dragging = 0;
     g_keyboard_shift = 0;
     g_keyboard_caps_lock = 0;
-    g_keyboard_num_lock = 0;
+    g_keyboard_num_lock = 1;
+    g_keyboard_scroll_lock = 0;
     g_key_shift = 0;
     g_key_ext = 0;
     g_key_caps_down = 0;
     g_key_num_down = 0;
+    g_key_scroll_down = 0;
     g_keyboard_underlay_valid = 0;
 
     /* 11.3 渲染启动加载界面（静态部分 + 加载圈首帧） */
@@ -3456,6 +3650,7 @@ void kmain(uint32_t mb_info_addr)
     } else {
         serial_puts("[lunar] ps/2 mouse not available, cursor static\r\n");
     }
+    keyboard_led_update();
     serial_puts("[lunar] ps/2 keyboard polling enabled\r\n");
 
     cursor_place(g_width / 2, g_height / 2);

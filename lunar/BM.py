@@ -17,8 +17,8 @@ def encode(text: str) -> str:
     encoded = []
     for char in text:
         codepoint = ord(char)
-        if 0xD800 <= codepoint <= 0xDFFF:
-            raise ValueError("surrogate code points are not valid text")
+        if codepoint == 0 or 0xD800 <= codepoint <= 0xDFFF:
+            raise ValueError("NUL and surrogate code points are not valid text")
 
         value = (codepoint * KEY + OFFSET) & MASK
         block = []
@@ -47,7 +47,11 @@ def decode(code_str: str) -> str:
             value = (value << 5) | digit
 
         codepoint = ((value - OFFSET) * INVERSE_KEY) & MASK
-        if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+        if (
+            codepoint == 0
+            or codepoint > 0x10FFFF
+            or 0xD800 <= codepoint <= 0xDFFF
+        ):
             raise ValueError("decoded value is not a Unicode scalar")
         decoded.append(chr(codepoint))
     return "".join(decoded)
