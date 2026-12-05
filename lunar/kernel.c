@@ -1997,7 +1997,7 @@ static void keyboard_window_render(void)
     row_y += key_h + gap;
     for (i = 0; i < 10; i++) {
         char label[2];
-        label[0] = g_keyboard_shift
+        label[0] = (g_keyboard_shift ^ g_keyboard_caps_lock)
                  ? (char)(row_qwerty[i] - 'a' + 'A')
                  : row_qwerty[i];
         label[1] = 0;
@@ -2010,7 +2010,7 @@ static void keyboard_window_render(void)
     start_x = x + (w - total_w) / 2;
     for (i = 0; i < 9; i++) {
         char label[2];
-        label[0] = g_keyboard_shift
+        label[0] = (g_keyboard_shift ^ g_keyboard_caps_lock)
                  ? (char)(row_home[i] - 'a' + 'A')
                  : row_home[i];
         label[1] = 0;
@@ -2023,7 +2023,7 @@ static void keyboard_window_render(void)
     start_x = x + (w - total_w) / 2;
     for (i = 0; i < 7; i++) {
         char label[2];
-        label[0] = g_keyboard_shift
+        label[0] = (g_keyboard_shift ^ g_keyboard_caps_lock)
                  ? (char)(row_bottom[i] - 'a' + 'A')
                  : row_bottom[i];
         label[1] = 0;
@@ -2034,13 +2034,19 @@ static void keyboard_window_render(void)
                      2 * key_w, key_h, VK_KEY_BACKSPACE, 0, "Bksp");
 
     row_y += key_h + gap;
-    total_w = 2 * key_w + 4 * key_w + 2 * key_w + 2 * gap;
+    total_w = 10 * key_w + 4 * gap;
     start_x = x + (w - total_w) / 2;
-    virtual_key_draw(start_x, row_y, 2 * key_w, key_h,
+    virtual_key_draw(start_x, row_y, key_w, key_h,
+                     VK_KEY_NUM_LOCK, 0, "Num");
+    virtual_key_draw(start_x + key_w + gap, row_y, key_w, key_h,
+                     VK_KEY_CAPS_LOCK, 0, "Caps");
+    virtual_key_draw(start_x + 2 * (key_w + gap), row_y, 2 * key_w, key_h,
                      VK_KEY_SHIFT, 0, "Shift");
-    virtual_key_draw(start_x + 2 * key_w + gap, row_y, 4 * key_w, key_h,
+    virtual_key_draw(start_x + 4 * key_w + 3 * gap, row_y,
+                     4 * key_w, key_h,
                      VK_KEY_CHARACTER, ' ', "Space");
-    virtual_key_draw(start_x + 6 * key_w + 2 * gap, row_y, 2 * key_w, key_h,
+    virtual_key_draw(start_x + 8 * key_w + 4 * gap, row_y,
+                     2 * key_w, key_h,
                      VK_KEY_ENTER, 0, "Enter");
 
     if (offscreen) {
