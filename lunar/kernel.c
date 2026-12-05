@@ -1094,35 +1094,13 @@ static void draw_spinner(int cx, int cy, int radius, int frame)
     }
 }
 
-/* 10.4 无符号整数转十进制字符串（返回字符数，不含结尾 0） */
-static int u32_to_dec(uint32_t value, char *buf)
-{
-    char tmp[12];
-    int  n = 0;
-    int  i = 0;
-
-    if (value == 0) {
-        buf[0] = '0';
-        return 1;
-    }
-    while (value > 0 && n < 12) {
-        tmp[n++] = (char)('0' + (value % 10));
-        value /= 10;
-    }
-    while (n > 0) {
-        buf[i++] = tmp[--n];
-    }
-    return i;
-}
-
 /* 10.5 加载界面整体布局（仿 Windows 11 启动画面）
  *      竖向结构（以 1920x1080 为例）：
  *        徽标    : 水平居中，中心在 42% 屏高，边长约 1/5 屏高（比旧版小很多）
  *        加载圈  : 徽标正下方，一圈 8 个实心点绕圈旋转
- *        页脚    : 左下版本信息，右下实时分辨率（数值来自帧缓冲标签）
  *
  *      与旧版的区别：取消大号品牌字与进度条，让画面留白更多，
- *      视觉重心集中在「小徽标 + 旋转加载圈」，更接近系统启动画面。
+ *      视觉重心集中在「小徽标 + 旋转加载圈」。
  */
 static int g_spin_cx;
 static int g_spin_cy;
@@ -1166,36 +1144,6 @@ static void draw_loading_screen(void)
     /* 10.5.4 首帧加载圈 */
     draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, 0);
 
-    /* 10.5.5 页脚：一条细分隔线 + 左侧版本 + 右侧实时显示参数 */
-    draw_hline(48, g_height - 62, g_width - 96, RGB(30, 34, 52));
-
-    draw_string("Lunar OS 1.0", 48, g_height - 44, COLOR_TEXT_MUTE, 16);
-    draw_string("build 20261129", 48, g_height - 24, COLOR_TEXT_MUTE, 16);
-
-    {
-        char info[48];
-        int  n = 0;
-        int  x;
-
-        /* 由帧缓冲标签实际读到的宽、高、色深拼出 "1920 x 1080 @ 32 bpp" */
-        n += u32_to_dec((uint32_t)g_width, info + n);
-        info[n++] = ' ';
-        info[n++] = 'x';
-        info[n++] = ' ';
-        n += u32_to_dec((uint32_t)g_height, info + n);
-        info[n++] = ' ';
-        info[n++] = '@';
-        info[n++] = ' ';
-        n += u32_to_dec((uint32_t)g_bpp, info + n);
-        info[n++] = ' ';
-        info[n++] = 'b';
-        info[n++] = 'p';
-        info[n++] = 'p';
-        info[n]   = 0;
-
-        x = g_width - 48 - string_width(info, 16);
-        draw_string(info, x, g_height - 24, COLOR_TEXT_MUTE, 16);
-    }
 }
 
 /* 10.6.1 启动动画循环
@@ -1234,7 +1182,7 @@ static void boot_animation(int total_ms)
  *        用户名  : 徽标正下方，较大字号
  *        密码框  : 用户名下方，带占位提示与边框
  *        提示    : 密码框下方的小字说明
- *        页脚    : 与加载界面一致
+ *        操作按钮: 屏幕右下角
  *
  *      密码框是可输入的：鼠标点击后获得焦点，键盘字符直接写入框内，
  *      末尾跟随一条闪烁的竖线光标（详见 10.10）。
