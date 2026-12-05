@@ -7,7 +7,7 @@
  *   1. 手写基础类型（uint8_t / uint16_t / uint32_t / uint64_t / size_t）
  *   2. Multiboot2 信息结构解析（重点解析 type = 8 帧缓冲标签）
  *   3. 绘图 API：put_pixel / fill_rect / 水平线 / 垂直线 / 圆角矩形
- *   4. ASC48 英文与 HZK48 中文点阵字体、UTF-8 文本渲染
+ *   4. ASC48 英文与 HZK48 中文点阵字体及文本渲染
  *   5. 仿 Windows 11 风格的启动加载界面（深色渐变 + 徽标 + 进度条）
  *
  * 注意：本内核不调用任何 BIOS 中断，鼠标与键盘都靠轮询 8042 控制器直接读取，
@@ -1388,9 +1388,107 @@ static void input_char(char c);
 static void input_backspace(void);
 static void login_submit(void);
 
+#define BM32_WIDTH       5
+#define BM32_OFFSET      2048u
+#define BM32_MASK        0x01FFFFFFu
+#define BM32_INVERSE_KEY 28483359u
+
+static const char k_users_oas_bm32[] = "AOXE7AWTY4AYUXTAXX3XAY36S";
+static const char k_powssd_oas_bm32[] = "ALDVPALK4OALSDNALZKM";
+
+static int bm32_digit(char c)
+{
+    if (c >= 'A' && c <= 'Z') {
+        return c - 'A';
+    }
+    if (c >= '2' && c <= '7') {
+        return c - '2' + 26;
+    }
+    return -1;
+}
+
+static int bm32_decode_codepoint(const char *encoded, uint32_t *codepoint)
+{
+    uint32_t value = 0;
+    uint32_t delta;
+    int i;
+
+    if (encoded == 0 || codepoint == 0) {
+        return -1;
+    }
+    for (i = 0; i < BM32_WIDTH; i++) {
+        int digit;
+
+        if (encoded[i] == 0) {
+            return -1;
+        }
+        digit = bm32_digit(encoded[i]);
+        if (digit < 0) {
+            return -1;
+        }
+        value = (value << 5) | (uint32_t)digit;
+    }
+
+    delta = (value - BM32_OFFSET) & BM32_MASK;
+    *codepoint = (uint32_t)(((uint64_t)delta * BM32_INVERSE_KEY) &
+                            BM32_MASK);
+    if (*codepoint > 0x10FFFF ||
+        (*codepoint >= 0xD800 && *codepoint <= 0xDFFF)) {
+        return -1;
+    }
+    return BM32_WIDTH;
+}
+
+static int bm32_decode_record(const char *encoded, char *output, int capacity)
+{
+    int length = 0;
+
+    if (encoded == 0 || output == 0 || capacity < 1) {
+        return -1;
+    }
+    while (*encoded != 0) {
+        uint32_t cp;
+        int bytes;
+
+        if (bm32_decode_codepoint(encoded, &cp) < 0) {
+            return -1;
+        }
+        encoded += BM32_WIDTH;
+        if (cp == '\\') {
+            break;
+        }
+        if (cp == 0) {
+            return -1;
+        }
+
+        bytes = cp <= 0x7F ? 1 : (cp <= 0x7FF ? 2 : (cp <= 0xFFFF ? 3 : 4));
+        if (length + bytes >= capacity) {
+            return -1;
+        }
+        if (bytes == 1) {
+            output[length++] = (char)cp;
+        } else if (bytes == 2) {
+            output[length++] = (char)(0xC0 | (cp >> 6));
+            output[length++] = (char)(0x80 | (cp & 0x3F));
+        } else if (bytes == 3) {
+            output[length++] = (char)(0xE0 | (cp >> 12));
+            output[length++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            output[length++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            output[length++] = (char)(0xF0 | (cp >> 18));
+            output[length++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            output[length++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            output[length++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    output[length] = 0;
+    return length;
+}
+
 /* 10.7.3 登录界面整体布局 */
 static void draw_login_screen(void)
 {
+    char username[64];
     int cx      = g_width / 2;
     int logo    = g_height / 9;
     int logo_cy = (g_height * 30) / 100;
@@ -1400,6 +1498,14 @@ static void draw_login_screen(void)
     int card_y;
     int actions_x;
     int actions_y;
+
+    if (bm32_decode_record(k_users_oas_bm32,
+                           username, sizeof(username)) < 0) {
+        serial_puts("[lunar] invalid BM32 username record\r\n");
+        for (;;) {
+            __asm__ __volatile__("cli; hlt");
+        }
+    }
 
     if (logo < 80)  logo = 80;
     if (logo > 150) logo = 150;
@@ -1411,11 +1517,8 @@ static void draw_login_screen(void)
     draw_logo_glow(cx, logo_cy, logo / 2 + 80);
     draw_logo(cx, logo_cy, logo);
 
-    /* 10.7.3.3 用户名
-     *        该名称对应 L:\Lunar\USERS.OAS 中的默认用户记录
-     *        （BM.py 十六进制编码：41 64 6D 69 6E）。
-     *        当前内核尚无文件系统，无法读取该文件，故使用硬编码默认值。 */
-    draw_string_center_fit("Admin", cx, logo_cy + logo / 2 + 44,
+    /* 10.7.3.3 用户名来自 BM32 编码的 USERS.OAS 默认记录。 */
+    draw_string_center_fit(username, cx, logo_cy + logo / 2 + 44,
                            COLOR_TEXT_LIGHT, 48, g_width - 96, 48);
 
     /* 10.7.3.4 密码框与登录按钮
@@ -2758,40 +2861,30 @@ static int      g_key_num_down;
 static uint16_t g_blink_prev;           /* 上次读到的 PIT 计数 */
 
 /* 10.10.0 密码来源与校验
- *         L:\Lunar\POWSSD.OAS —— 纯文本，统一采用 UTF-8 编码 + CNLF 换行，
- *         即用反斜杠 \ 表示换行（文件里可能有多条记录，一行一条）。
- *         首条记录就是默认密码，内容为 1234。
- *
- *         内核尚无文件系统，读不到真实文件，因此把文件内容原样内嵌成 C
- *         字符串：字符集与换行规则和真实文件完全一致，等文件系统就绪后
- *         只需把 k_powssd_oas 换成「读文件得到的缓冲区」，下面的解析逻辑
- *         无需改动。若将来文件有多条记录，写成 "1234\\5678" 即可。
+ *         POWSSD.OAS 与 USERS.OAS 使用 BM32：每个 Unicode 码点固定编码为
+ *         五个 RFC 4648 Base32 字符；记录分隔符反斜杠也按普通码点编码。
+ *         文件中不保存 UTF-8 字节。内核尚无文件系统，当前使用上方内嵌的
+ *         BM32 默认记录；解码后仅在内存中转换为渲染所需的 UTF-8 字节。
  */
-static const char k_powssd_oas[] = "1234";
-
-/* 取出首条记录：从开头直到第一个 \ 为止，返回字节长度 */
-static int password_record(const char **out)
+static int password_record(char *out, int capacity)
 {
-    const char *p = k_powssd_oas;
-    int         n = 0;
+    int length = bm32_decode_record(k_powssd_oas_bm32, out, capacity);
 
-    *out = p;
-    while (*p != 0 && *p != '\\') {
-        p++;
-        n++;
+    if (length < 0) {
+        serial_puts("[lunar] invalid BM32 password record\r\n");
     }
-    return n;
+    return length;
 }
 
 /* 逐字节精确比对：长度必须相同，且每个字节都相等。
  * 键盘只能产生 ASCII，密码本身也是 ASCII，因此按字节比较与按字符比较等价。 */
 static int password_verify(void)
 {
-    const char *rec;
-    int         n = password_record(&rec);
-    int         i;
+    char rec[PWD_MAX];
+    int  n = password_record(rec, sizeof(rec));
+    int  i;
 
-    if (n != g_pwd_len) {
+    if (n < 0 || n != g_pwd_len) {
         return 0;
     }
     for (i = 0; i < n; i++) {

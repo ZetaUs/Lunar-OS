@@ -1,48 +1,76 @@
-#nuni 编码
+"""Reversible per-character BM32 text encoding."""
+
 KEY = 7391
+OFFSET = 2048
+BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+CODE_WIDTH = 5
+MODULUS = 1 << (5 * CODE_WIDTH)
+MASK = MODULUS - 1
+INVERSE_KEY = pow(KEY, -1, MODULUS)
+
 
 def encode(text: str) -> str:
-    """文字 → 纯数字串"""
-    parts = []
-    for ch in text:
-        c = ord(ch)
-        # 混淆计算
-        val = (c * KEY + 2048) % 100000
-        # 固定5位，前面补0，保证切分稳定
-        parts.append(f"{val:05d}")
-    return "".join(parts)
+    """Encode each Unicode scalar as five unpadded RFC 4648 Base32 symbols."""
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
+
+    encoded = []
+    for char in text:
+        codepoint = ord(char)
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise ValueError("surrogate code points are not valid text")
+
+        value = (codepoint * KEY + OFFSET) & MASK
+        block = []
+        for shift in (20, 15, 10, 5, 0):
+            block.append(BASE32_ALPHABET[(value >> shift) & 31])
+        encoded.append("".join(block))
+    return "".join(encoded)
+
 
 def decode(code_str: str) -> str:
-    """数字串 → 文字，每5位一组"""
-    if len(code_str) % 5 != 0:
-        raise ValueError("编码长度必须是5的倍数")
-    res = []
-    mod = 100000
-    # 求逆运算： (c * KEY + 2048) ≡ val (mod mod)
-    # 这里 KEY 和 mod 要互质才能求逆
-    inv_key = pow(KEY, -1, mod)
-    for i in range(0, len(code_str), 5):
-        seg = int(code_str[i:i+5])
-        raw = ((seg - 2048) * inv_key) % mod
-        res.append(chr(raw))
-    return "".join(res)
+    """Decode five-symbol BM32 blocks into Unicode scalars."""
+    if not isinstance(code_str, str):
+        raise TypeError("code_str must be str")
+    if len(code_str) % CODE_WIDTH != 0:
+        raise ValueError("encoded length must be a multiple of five")
+
+    decoded = []
+    for offset in range(0, len(code_str), CODE_WIDTH):
+        value = 0
+        for position, char in enumerate(code_str[offset:offset + CODE_WIDTH]):
+            digit = BASE32_ALPHABET.find(char)
+            if digit < 0:
+                raise ValueError(
+                    "invalid Base32 symbol at position %d" % (offset + position)
+                )
+            value = (value << 5) | digit
+
+        codepoint = ((value - OFFSET) * INVERSE_KEY) & MASK
+        if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+            raise ValueError("decoded value is not a Unicode scalar")
+        decoded.append(chr(codepoint))
+    return "".join(decoded)
+
+
+def main() -> None:
+    while True:
+        print("\n===== BM32 text encoding =====")
+        print("1 Encode text")
+        print("2 Decode BM32")
+        print("0 Exit")
+        operation = input("Select: ")
+
+        if operation == "1":
+            print("Encoded:", encode(input("Text: ")))
+        elif operation == "2":
+            try:
+                print("Decoded:", decode(input("BM32: ")))
+            except ValueError as error:
+                print("Error:", error)
+        elif operation == "0":
+            break
 
 
 if __name__ == "__main__":
-    while True:
-        print("\n===== Zeta 算法编码 =====")
-        print("1 文字编码")
-        print("2 数字解码")
-        print("0 退出")
-        op = input("选择：")
-        if op == "1":
-            s = input("输入文字：")
-            print("编码结果：", encode(s))
-        elif op == "2":
-            num = input("输入数字串：")
-            try:
-                print("还原：", decode(num))
-            except Exception as e:
-                print("错误：", e)
-        elif op == "0":
-            break
+    main()
