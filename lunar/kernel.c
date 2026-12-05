@@ -1886,6 +1886,29 @@ static void keyboard_window_restore_underlay(void)
     g_keyboard_underlay_valid = 0;
 }
 
+static void keyboard_window_restore_underlay_at(int x, int y, int w, int h)
+{
+    int row, col;
+
+    if (!g_keyboard_underlay_valid) {
+        return;
+    }
+    for (row = 0; row < h; row++) {
+        int screen_y = y + row;
+        if (screen_y < 0 || screen_y >= g_height) {
+            continue;
+        }
+        for (col = 0; col < w; col++) {
+            int screen_x = x + col;
+            if (screen_x >= 0 && screen_x < g_width) {
+                g_fb[(size_t)screen_y * (size_t)g_pitch + (size_t)screen_x] =
+                    g_keyboard_underlay[row * VK_WINDOW_BUFFER_WIDTH + col];
+            }
+        }
+    }
+    g_keyboard_underlay_valid = 0;
+}
+
 static void keyboard_window_sync_underlay(int x, int y, int w, int h)
 {
     int win_x, win_y, win_w, win_h;
@@ -2084,13 +2107,19 @@ static int keyboard_window_key_at(int x, int y)
 static void keyboard_window_drag_by(int dx, int dy)
 {
     int max_x, max_y;
+    int old_x, old_y, old_w, old_h;
 
     if (!g_keyboard_window_dragging || g_keyboard_window_maximized) {
         return;
     }
 
+    old_x = g_keyboard_window_x;
+    old_y = g_keyboard_window_y;
+    old_w = g_keyboard_window_w;
+    old_h = g_keyboard_window_h;
+
     cursor_suspend();
-    keyboard_window_restore_underlay();
+    keyboard_window_restore_underlay_at(old_x, old_y, old_w, old_h);
 
     max_x = g_width - g_keyboard_window_w;
     max_y = g_height - g_keyboard_window_h;
@@ -2456,9 +2485,10 @@ static void mouse_poll(void)
 
             /* PS/2 的 Y 正方向是「向上」，屏幕坐标是「向下」，所以取反 */
             if (dx != 0 || dy != 0) {
-                cursor_move(dx, -dy);
                 if (g_keyboard_window_dragging && (flags & 0x01)) {
                     keyboard_window_drag_by(dx, -dy);
+                } else {
+                    cursor_move(dx, -dy);
                 }
             }
 
