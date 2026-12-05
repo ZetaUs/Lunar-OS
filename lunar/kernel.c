@@ -3337,6 +3337,12 @@ void kmain(uint32_t mb_info_addr)
     g_keyboard_window_maximized = 0;
     g_keyboard_window_dragging = 0;
     g_keyboard_shift = 0;
+    g_keyboard_caps_lock = 0;
+    g_keyboard_num_lock = 0;
+    g_key_shift = 0;
+    g_key_ext = 0;
+    g_key_caps_down = 0;
+    g_key_num_down = 0;
     g_keyboard_underlay_valid = 0;
 
     /* 11.3 渲染启动加载界面（静态部分 + 加载圈首帧） */
