@@ -3033,8 +3033,13 @@ static void keyboard_handle(uint8_t code)
         g_key_ext = 1;
         return;
     }
-    if (g_key_ext) {                /* 扩展键（方向键/Home/End 等）暂不支持 */
+    if (g_key_ext) {
         g_key_ext = 0;
+        if (code == 0x1C) {         /* 小键盘 Enter */
+            login_submit();
+        } else if (code == 0x35) {  /* 小键盘 / */
+            input_char('/');
+        }
         return;
     }
     if (code == 0xFA || code == 0xEE) {   /* ACK / Echo，不是按键 */
@@ -3045,6 +3050,10 @@ static void keyboard_handle(uint8_t code)
         make = (uint8_t)(code & 0x7F);
         if (make == 0x2A || make == 0x36) {
             g_key_shift = 0;        /* 左/右 Shift 抬起 */
+        } else if (make == 0x3A) {
+            g_key_caps_down = 0;
+        } else if (make == 0x45) {
+            g_key_num_down = 0;
         }
         return;
     }
@@ -3053,7 +3062,58 @@ static void keyboard_handle(uint8_t code)
         g_key_shift = 1;
         return;
     }
-    if (code >= 0x3A) {             /* CapsLock / F1~F12 / NumLock 等，忽略 */
+    if (code == 0x3A) {             /* Caps Lock：长按重复 make 码只切换一次 */
+        if (!g_key_caps_down) {
+            g_keyboard_caps_lock = !g_keyboard_caps_lock;
+            keyboard_window_refresh_if_visible();
+        }
+        g_key_caps_down = 1;
+        return;
+    }
+    if (code == 0x45) {             /* Num Lock */
+        if (!g_key_num_down) {
+            g_keyboard_num_lock = !g_keyboard_num_lock;
+            keyboard_window_refresh_if_visible();
+        }
+        g_key_num_down = 1;
+        return;
+    }
+    if (code == 0x37) {             /* 小键盘 * */
+        input_char('*');
+        return;
+    }
+    if (code == 0x4A) {
+        input_char('-');
+        return;
+    }
+    if (code == 0x4E) {
+        input_char('+');
+        return;
+    }
+    if (code >= 0x47 && code <= 0x53) {
+        if (g_keyboard_num_lock) {
+            char digit = 0;
+            switch (code) {
+            case 0x47: digit = '7'; break;
+            case 0x48: digit = '8'; break;
+            case 0x49: digit = '9'; break;
+            case 0x4B: digit = '4'; break;
+            case 0x4C: digit = '5'; break;
+            case 0x4D: digit = '6'; break;
+            case 0x4F: digit = '1'; break;
+            case 0x50: digit = '2'; break;
+            case 0x51: digit = '3'; break;
+            case 0x52: digit = '0'; break;
+            case 0x53: digit = '.'; break;
+            default: break;
+            }
+            if (digit != 0) {
+                input_char(digit);
+            }
+        }
+        return;
+    }
+    if (code >= 0x3A) {
         return;
     }
 
@@ -3066,7 +3126,12 @@ static void keyboard_handle(uint8_t code)
         return;
     }
 
-    input_char(g_key_shift ? k_keymap_shift[code] : k_keymap[code]);
+    if (k_keymap[code] >= 'a' && k_keymap[code] <= 'z') {
+        input_char((g_key_shift ^ g_keyboard_caps_lock)
+                 ? k_keymap_shift[code] : k_keymap[code]);
+    } else {
+        input_char(g_key_shift ? k_keymap_shift[code] : k_keymap[code]);
+    }
 }
 
 static void mouse_apply_motion(int dx, int dy)
