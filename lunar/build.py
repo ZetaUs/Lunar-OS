@@ -40,6 +40,7 @@ BOOT_ASM = os.path.join(ROOT, "boot.asm")
 KERNEL_C = os.path.join(ROOT, "kernel.c")
 LINKER_SCRIPT = os.path.join(ROOT, "kernel.ld")
 FONT_GENERATOR = os.path.join(ROOT, "tools", "gen_hzk_font.py")
+LOGIN_ICON_GENERATOR = os.path.join(ROOT, "tools", "gen_login_icons.py")
 
 BOOT_OBJ = os.path.join(BUILD_DIR, "boot.o")
 KERNEL_OBJ = os.path.join(BUILD_DIR, "kernel.o")
@@ -305,6 +306,7 @@ def wrap_elf64(flat_path, out_path, entry, mem_end):
 # -----------------------------------------------------------------------------
 def build_linux():
     run([sys.executable, FONT_GENERATOR])
+    run([sys.executable, LOGIN_ICON_GENERATOR])
     nasm = which("nasm")
     gcc = which("gcc")
     ld = which("ld")
@@ -352,6 +354,7 @@ def build_linux():
 # -----------------------------------------------------------------------------
 def build_windows():
     run([sys.executable, FONT_GENERATOR])
+    run([sys.executable, LOGIN_ICON_GENERATOR])
     # GCC 通过 PATH 查找 cc1.exe 等内部组件，必须把工具链 bin 目录加入 PATH；
     # 提前加入也能让 which() 直接命中工具链内的 gcc/ld/objcopy
     env = dict(os.environ)

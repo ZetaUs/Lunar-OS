@@ -734,6 +734,7 @@ void draw_string_center_fit(const char *s, int cx, int y, uint32_t color,
 }
 
 #include "logo.h"
+#include "login_icons.h"
 
 /* 鼠标光标资源（由 tools/gen_cursor.py 解析 Windows 光标生成，纯数据）
  * 含三种光标：CURSOR_ARROW（普通箭头）、CURSOR_IBEAM（输入框竖线）、
@@ -1281,7 +1282,7 @@ static void draw_login_button(int x, int y, int w, int h, const char *label)
                            RGB(20, 22, 30), 48, w - 24, h - 8);
 }
 
-/* 登录页右下角的圆角操作按钮，仅用图形绘制，不依赖外部图标资源。 */
+/* 登录页右下角的圆角操作按钮。 */
 #define LOGIN_ACTION_WIDTH  64
 #define LOGIN_ACTION_HEIGHT 44
 #define LOGIN_ACTION_GAP    10
@@ -1312,11 +1313,27 @@ static void draw_action_line(int x0, int y0, int x1, int y1, uint32_t color)
     }
 }
 
+static void draw_login_action_icon(const uint8_t *alpha, int x, int y,
+                                   uint32_t color)
+{
+    int row, col;
+
+    for (row = 0; row < LOGIN_ICON_SIZE; row++) {
+        for (col = 0; col < LOGIN_ICON_SIZE; col++) {
+            uint32_t opacity = alpha[row * LOGIN_ICON_SIZE + col];
+            if (opacity == 255) {
+                put_pixel(x + col, y + row, color);
+            } else if (opacity != 0) {
+                blend_pixel(x + col, y + row, color, opacity);
+            }
+        }
+    }
+}
+
 static void draw_login_action_button(int x, int y, int kind)
 {
     int cx = x + LOGIN_ACTION_WIDTH / 2;
     int cy = y + LOGIN_ACTION_HEIGHT / 2;
-    int dx, dy;
     uint32_t icon = RGB(224, 230, 242);
     uint32_t bg = RGB(40, 44, 58);
 
@@ -1335,30 +1352,13 @@ static void draw_login_action_button(int x, int y, int kind)
         fill_rect(cx - 6, cy + 1, 3, 2, icon);
         fill_rect(cx - 1, cy + 1, 8, 2, icon);
     } else if (kind == 1) {
-        /* 关机：留有缺口的圆环与中间竖线。 */
-        for (dy = -9; dy <= 9; dy++) {
-            for (dx = -9; dx <= 9; dx++) {
-                int d2 = dx * dx + dy * dy;
-                if (d2 >= 49 && d2 <= 81 &&
-                    !(dy < -5 && dx >= -3 && dx <= 3)) {
-                    put_pixel(cx + dx, cy + dy + 2, icon);
-                }
-            }
-        }
-        fill_rect(cx - 1, cy - 12, 3, 11, icon);
+        draw_login_action_icon(g_shutdown_icon_alpha,
+                               cx - LOGIN_ICON_SIZE / 2,
+                               cy - LOGIN_ICON_SIZE / 2, icon);
     } else {
-        /* 重启：在圆弧缺口处补上方向箭头。 */
-        for (dy = -9; dy <= 9; dy++) {
-            for (dx = -9; dx <= 9; dx++) {
-                int d2 = dx * dx + dy * dy;
-                if (d2 >= 49 && d2 <= 81 &&
-                    !(dx > 4 && dy < -4)) {
-                    put_pixel(cx + dx, cy + dy, icon);
-                }
-            }
-        }
-        draw_action_line(cx + 8, cy - 5, cx + 3, cy - 8, icon);
-        draw_action_line(cx + 8, cy - 5, cx + 8, cy + 1, icon);
+        draw_login_action_icon(g_restart_icon_alpha,
+                               cx - LOGIN_ICON_SIZE / 2,
+                               cy - LOGIN_ICON_SIZE / 2, icon);
     }
 }
 

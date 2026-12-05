@@ -33,6 +33,7 @@ BOOT_SRC := boot.asm
 KERN_SRC := kernel.c
 LDS      := kernel.ld
 FONT_HEADER := hzk_font.h
+LOGIN_ICON_HEADER := login_icons.h
 
 BOOT_OBJ := $(BUILD)/boot.o
 KERN_OBJ := $(BUILD)/kernel.o
@@ -89,7 +90,10 @@ $(BOOT_OBJ): $(BOOT_SRC)
 $(FONT_HEADER): ../HZK/ASC48 ../HZK/HZK48 tools/gen_hzk_font.py
 	python3 tools/gen_hzk_font.py
 
-$(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER)
+$(LOGIN_ICON_HEADER): ../image/shutdown.png ../image/restart.png tools/gen_login_icons.py
+	python3 tools/gen_login_icons.py
+
+$(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER) $(LOGIN_ICON_HEADER)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
