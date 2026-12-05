@@ -2363,7 +2363,6 @@ static int keyboard_window_covers_rect(int x, int y, int w, int h)
     return x0 < x1 && y0 < y1;
 }
 
-static void keyboard_window_refresh_if_visible(void);
 static void keyboard_window_open(void)
 {
     int default_w = g_width / 2;
@@ -3022,8 +3021,8 @@ static void system_restart(void)
 }
 
 /* 10.10.8 键盘扫描码处理
- *         只做三件事：维护 Shift 状态、丢弃抬键与扩展键、把有效键转成字符。
- *         长按会连续收到 make 码，因此字符自然重复，无需额外实现自动重复。
+ *         维护 Shift 与锁定键状态，忽略不支持的导航键，并处理主键盘及小键盘输入。
+ *         锁定键只在按下沿切换，普通字符则保留扫描码的自动重复行为。
  */
 static void keyboard_handle(uint8_t code)
 {
