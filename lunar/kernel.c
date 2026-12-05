@@ -2070,6 +2070,15 @@ static void keyboard_window_render(void)
     }
 }
 
+static void keyboard_window_refresh_if_visible(void)
+{
+    if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
+        cursor_suspend();
+        keyboard_window_render();
+        cursor_resume();
+    }
+}
+
 static int keyboard_window_control_at(int x, int y)
 {
     int win_x, win_y, win_w, win_h;
@@ -2466,14 +2475,23 @@ static void keyboard_window_virtual_key_press(int index)
     }
     if (key->type == VK_KEY_SHIFT) {
         g_keyboard_shift = !g_keyboard_shift;
-        cursor_suspend();
-        keyboard_window_render();
-        cursor_resume();
+        keyboard_window_refresh_if_visible();
+        return;
+    }
+    if (key->type == VK_KEY_CAPS_LOCK) {
+        g_keyboard_caps_lock = !g_keyboard_caps_lock;
+        keyboard_window_refresh_if_visible();
+        return;
+    }
+    if (key->type == VK_KEY_NUM_LOCK) {
+        g_keyboard_num_lock = !g_keyboard_num_lock;
+        keyboard_window_refresh_if_visible();
         return;
     }
     if (key->type == VK_KEY_CHARACTER) {
         char c = key->value;
-        if (c >= 'a' && c <= 'z' && g_keyboard_shift) {
+        if (c >= 'a' && c <= 'z' &&
+            (g_keyboard_shift ^ g_keyboard_caps_lock)) {
             c = (char)(c - 'a' + 'A');
         }
         input_char(c);
@@ -2735,6 +2753,8 @@ static char     g_pwd_text[PWD_MAX];    /* 已输入的字符（明文保存） 
 static int      g_pwd_len;
 static int      g_key_shift;            /* 左右 Shift 是否按下 */
 static int      g_key_ext;              /* 上一个字节是 0xE0 扩展前缀 */
+static int      g_key_caps_down;
+static int      g_key_num_down;
 
 static uint16_t g_blink_prev;           /* 上次读到的 PIT 计数 */
 
