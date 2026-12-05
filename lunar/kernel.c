@@ -1378,6 +1378,13 @@ static void login_click(int x, int y);
 static void login_submit(void);
 static void input_blink_tick(void);
 static void keyboard_window_render(void);
+static void keyboard_window_open(void);
+static void keyboard_window_close(void);
+static void keyboard_window_minimize(void);
+static void keyboard_window_toggle_maximize(void);
+static int keyboard_window_control_at(int x, int y);
+static int keyboard_window_key_at(int x, int y);
+static int keyboard_window_title_hit(int x, int y);
 static void cursor_suspend(void);
 static void cursor_resume(void);
 
@@ -1412,6 +1419,14 @@ static int g_virtual_key_count;
 static int g_keyboard_underlay_valid;
 static uint32_t g_keyboard_underlay[
     VK_WINDOW_BUFFER_WIDTH * VK_WINDOW_BUFFER_HEIGHT];
+static int g_pwd_focus;
+static int g_caret_on = 1;
+static uint32_t g_blink_acc;
+
+static void password_box_render(void);
+static void input_char(char c);
+static void input_backspace(void);
+static void login_submit(void);
 
 /* 10.7.3 登录界面整体布局 */
 static void draw_login_screen(void)
@@ -1902,11 +1917,11 @@ static void keyboard_window_sync_underlay(int x, int y, int w, int h)
 static void keyboard_window_render(void)
 {
     static const char digits[] = "1234567890";
-    static const char row_qwerty[] = "QWERTYUIOP";
-    static const char row_home[] = "ASDFGHJKL";
-    static const char row_bottom[] = "ZXCVBNM";
+    static const char row_qwerty[] = "qwertyuiop";
+    static const char row_home[] = "asdfghjkl";
+    static const char row_bottom[] = "zxcvbnm";
     int x, y, w, h;
-    int content_x, content_w, key_w, key_h, gap = 8;
+    int content_w, key_w, key_h, gap = 8;
     int row_y, i, total_w, start_x;
     int ctrl_w = 46, ctrl_h = 34, ctrl_gap = 8;
     int ctrl_y;
@@ -1955,7 +1970,6 @@ static void keyboard_window_render(void)
                      ctrl_x + 2 * (ctrl_w + ctrl_gap) + 15,
                      ctrl_y + 24, white);
 
-    content_x = x + 28;
     content_w = w - 56;
     key_w = (content_w - 9 * gap) / 10;
     if (key_w < 18) {
@@ -1984,7 +1998,9 @@ static void keyboard_window_render(void)
     row_y += key_h + gap;
     for (i = 0; i < 10; i++) {
         char label[2];
-        label[0] = row_qwerty[i];
+        label[0] = g_keyboard_shift
+                 ? (char)(row_qwerty[i] - 'a' + 'A')
+                 : row_qwerty[i];
         label[1] = 0;
         virtual_key_draw(start_x + i * (key_w + gap), row_y,
                          key_w, key_h, VK_KEY_CHARACTER, row_qwerty[i], label);
@@ -1995,7 +2011,9 @@ static void keyboard_window_render(void)
     start_x = x + (w - total_w) / 2;
     for (i = 0; i < 9; i++) {
         char label[2];
-        label[0] = row_home[i];
+        label[0] = g_keyboard_shift
+                 ? (char)(row_home[i] - 'a' + 'A')
+                 : row_home[i];
         label[1] = 0;
         virtual_key_draw(start_x + i * (key_w + gap), row_y,
                          key_w, key_h, VK_KEY_CHARACTER, row_home[i], label);
@@ -2006,7 +2024,9 @@ static void keyboard_window_render(void)
     start_x = x + (w - total_w) / 2;
     for (i = 0; i < 7; i++) {
         char label[2];
-        label[0] = row_bottom[i];
+        label[0] = g_keyboard_shift
+                 ? (char)(row_bottom[i] - 'a' + 'A')
+                 : row_bottom[i];
         label[1] = 0;
         virtual_key_draw(start_x + i * (key_w + gap), row_y,
                          key_w, key_h, VK_KEY_CHARACTER, row_bottom[i], label);
@@ -2086,18 +2106,177 @@ static void keyboard_window_drag_by(int dx, int dy)
     cursor_resume();
 }
 
+static int keyboard_window_title_hit(int x, int y)
+{
+    int win_x, win_y, win_w, win_h;
+
+    if (!g_keyboard_window_visible || g_keyboard_window_minimized ||
+        g_keyboard_window_maximized) {
+        return 0;
+    }
+    keyboard_window_bounds(&win_x, &win_y, &win_w, &win_h);
+    return inside(x, y, win_x, win_y, win_w, 66);
+}
+
+static int keyboard_window_covers_rect(int x, int y, int w, int h)
+{
+    int win_x, win_y, win_w, win_h;
+    int x0, y0, x1, y1;
+
+    if (!g_keyboard_window_visible || g_keyboard_window_minimized) {
+        return 0;
+    }
+
+    keyboard_window_bounds(&win_x, &win_y, &win_w, &win_h);
+    x0 = x > win_x ? x : win_x;
+    y0 = y > win_y ? y : win_y;
+    x1 = x + w < win_x + win_w ? x + w : win_x + win_w;
+    y1 = y + h < win_y + win_h ? y + h : win_y + win_h;
+    return x0 < x1 && y0 < y1;
+}
+
+static void keyboard_window_open(void)
+{
+    int default_w = g_width / 2;
+    int default_h = g_height / 2;
+
+    if (g_keyboard_window_visible) {
+        g_keyboard_window_minimized = 0;
+        g_keyboard_window_visible = 1;
+        password_box_render();
+        return;
+    }
+
+    if (default_w < 720) default_w = 720;
+    if (default_w > 960) default_w = 960;
+    if (default_h < 420) default_h = 420;
+    if (default_h > 560) default_h = 560;
+
+    g_keyboard_window_visible = 1;
+    g_keyboard_window_minimized = 0;
+    g_keyboard_window_maximized = 0;
+    g_keyboard_window_dragging = 0;
+    g_keyboard_window_w = default_w;
+    g_keyboard_window_h = default_h;
+    g_keyboard_window_x = (g_width - default_w) / 2;
+    g_keyboard_window_y = (g_height - default_h) / 2;
+    g_keyboard_underlay_valid = 0;
+
+    g_pwd_focus = 1;
+    g_caret_on = 1;
+    g_blink_acc = 0;
+    password_box_render();
+}
+
+static void keyboard_window_close(void)
+{
+    if (!g_keyboard_window_visible) {
+        return;
+    }
+    cursor_suspend();
+    if (!g_keyboard_window_maximized) {
+        keyboard_window_restore_underlay();
+    }
+    g_keyboard_window_visible = 0;
+    g_keyboard_window_minimized = 0;
+    g_keyboard_window_maximized = 0;
+    g_keyboard_window_dragging = 0;
+    g_keyboard_underlay_valid = 0;
+    cursor_resume();
+}
+
+static void keyboard_window_minimize(void)
+{
+    if (!g_keyboard_window_visible) {
+        return;
+    }
+    cursor_suspend();
+    if (!g_keyboard_window_maximized) {
+        keyboard_window_restore_underlay();
+    }
+    g_keyboard_window_minimized = 1;
+    g_keyboard_window_dragging = 0;
+    g_keyboard_underlay_valid = 0;
+    cursor_resume();
+}
+
+static void keyboard_window_toggle_maximize(void)
+{
+    if (!g_keyboard_window_visible) {
+        return;
+    }
+    cursor_suspend();
+    if (g_keyboard_window_maximized) {
+        g_keyboard_window_visible = 0;
+        g_keyboard_underlay_valid = 0;
+        draw_login_screen();
+        g_keyboard_window_visible = 1;
+        g_keyboard_window_maximized = 0;
+        keyboard_window_save_underlay();
+    } else {
+        keyboard_window_restore_underlay();
+        g_keyboard_window_maximized = 1;
+        g_keyboard_underlay_valid = 0;
+    }
+    keyboard_window_render();
+    cursor_resume();
+}
+
+static void keyboard_window_virtual_key_press(int index)
+{
+    virtual_key *key;
+
+    if (index < 0 || index >= g_virtual_key_count) {
+        return;
+    }
+    key = &g_virtual_keys[index];
+    g_pwd_focus = 1;
+    g_caret_on = 1;
+    g_blink_acc = 0;
+
+    if (key->type == VK_KEY_BACKSPACE) {
+        input_backspace();
+        return;
+    }
+    if (key->type == VK_KEY_ENTER) {
+        login_submit();
+        return;
+    }
+    if (key->type == VK_KEY_SHIFT) {
+        g_keyboard_shift = !g_keyboard_shift;
+        cursor_suspend();
+        keyboard_window_render();
+        cursor_resume();
+        return;
+    }
+    if (key->type == VK_KEY_CHARACTER) {
+        char c = key->value;
+        if (c >= 'a' && c <= 'z' && g_keyboard_shift) {
+            c = (char)(c - 'a' + 'A');
+        }
+        input_char(c);
+    }
+}
+
 /* 10.9.9 根据光标热点所在区域选择光标形状 */
 static int cursor_pick_id(int x, int y)
 {
+    if (keyboard_window_control_at(x, y) >= 0 ||
+        keyboard_window_key_at(x, y) >= 0) {
+        return CURSOR_HAND;
+    }
+    if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
+        int win_x, win_y, win_w, win_h;
+        keyboard_window_bounds(&win_x, &win_y, &win_w, &win_h);
+        if (inside(x, y, win_x, win_y, win_w, win_h)) {
+            return CURSOR_ARROW;
+        }
+    }
     if (inside(x, y, g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h)) {
         return CURSOR_IBEAM;
     }
     if (inside(x, y, g_btn_x, g_btn_y, g_btn_w, g_btn_h) ||
         login_action_at(x, y) >= 0) {
-        return CURSOR_HAND;
-    }
-    if (keyboard_window_control_at(x, y) >= 0 ||
-        keyboard_window_key_at(x, y) >= 0) {
         return CURSOR_HAND;
     }
     return CURSOR_ARROW;
@@ -2317,13 +2496,10 @@ static void mouse_poll(void)
 
 static char     g_pwd_text[PWD_MAX];    /* 已输入的字符（明文保存） */
 static int      g_pwd_len;
-static int      g_pwd_focus;            /* 1 = 密码框有焦点，可接收键盘 */
-static int      g_caret_on = 1;         /* 光标当前是否可见（闪烁相位） */
 static int      g_key_shift;            /* 左右 Shift 是否按下 */
 static int      g_key_ext;              /* 上一个字节是 0xE0 扩展前缀 */
 
 static uint16_t g_blink_prev;           /* 上次读到的 PIT 计数 */
-static uint32_t g_blink_acc;            /* 自上次翻转以来累计的计数 */
 
 /* 10.10.0 密码来源与校验
  *         L:\Lunar\POWSSD.OAS —— 纯文本，统一采用 UTF-8 编码 + CNLF 换行，
@@ -2644,6 +2820,41 @@ static void keyboard_handle(uint8_t code)
 static void login_click(int x, int y)
 {
     int action;
+    int control;
+    int key_index;
+
+    if (g_keyboard_window_visible) {
+        control = keyboard_window_control_at(x, y);
+        if (control >= 0) {
+            if (control == 0) {
+                keyboard_window_minimize();
+            } else if (control == 1) {
+                keyboard_window_toggle_maximize();
+            } else {
+                keyboard_window_close();
+            }
+            return;
+        }
+
+        key_index = keyboard_window_key_at(x, y);
+        if (key_index >= 0) {
+            keyboard_window_virtual_key_press(key_index);
+            return;
+        }
+
+        if (keyboard_window_title_hit(x, y)) {
+            g_keyboard_window_dragging = 1;
+            return;
+        }
+
+        {
+            int win_x, win_y, win_w, win_h;
+            keyboard_window_bounds(&win_x, &win_y, &win_w, &win_h);
+            if (inside(x, y, win_x, win_y, win_w, win_h)) {
+                return;
+            }
+        }
+    }
 
     if (inside(x, y, g_pwd_x, g_pwd_y, g_pwd_w, g_pwd_h)) {
         if (!g_pwd_focus) {
@@ -2657,10 +2868,7 @@ static void login_click(int x, int y)
 
     action = login_action_at(x, y);
     if (action == 0) {
-        g_pwd_focus = 1;
-        g_caret_on  = 1;
-        g_blink_acc = 0;
-        password_box_render();
+        keyboard_window_open();
         return;
     }
     if (action == 1) {
@@ -2718,10 +2926,12 @@ static void input_blink_tick(void)
     g_caret_on = !g_caret_on;
 
     cursor_suspend();
-    if (g_caret_on) {
-        fill_rect(caret_x(), caret_y(), 2, 16, COLOR_TEXT);
-    } else {
-        fill_rect(caret_x(), caret_y(), 2, 16, PWD_FILL);
+    if (!keyboard_window_covers_rect(caret_x(), caret_y(), 2, 16)) {
+        if (g_caret_on) {
+            fill_rect(caret_x(), caret_y(), 2, 16, COLOR_TEXT);
+        } else {
+            fill_rect(caret_x(), caret_y(), 2, 16, PWD_FILL);
+        }
     }
     cursor_resume();
 }
@@ -2782,6 +2992,13 @@ void kmain(uint32_t mb_info_addr)
         g_pitch  = 1920;
         g_bpp    = 32;
     }
+
+    g_keyboard_window_visible = 0;
+    g_keyboard_window_minimized = 0;
+    g_keyboard_window_maximized = 0;
+    g_keyboard_window_dragging = 0;
+    g_keyboard_shift = 0;
+    g_keyboard_underlay_valid = 0;
 
     /* 11.3 渲染启动加载界面（静态部分 + 加载圈首帧） */
     draw_loading_screen();

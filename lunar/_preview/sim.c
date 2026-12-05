@@ -9,6 +9,7 @@
  *   typed   登录界面 + 已输入密码（掩码 * + 插入点光标）
  *   wrong   登录界面 + 密码错误（框下方红色提示行）
  *   ok      登录界面 + 密码正确（无提示行）
+ *   keyboard 登录界面 + 屏幕键盘窗口已打开
  * 仅用于开发期目视验证 UI 布局，不属于内核本体。 */
 #define LUNAR_HOST_PREVIEW 1
 #include <stdio.h>
@@ -121,6 +122,12 @@ int main(int argc, char **argv)
         save("out_ok.bin");
         printf("error=%d len=%d verify=%d\n",
                g_login_error, g_pwd_len, password_verify());
+    } else if (strcmp(screen, "keyboard") == 0) {
+        draw_login_screen();
+        keyboard_window_open();
+        cursor_place(g_width / 2, g_height / 2);
+        save("out_keyboard.bin");
+        report("keyboard");
     } else {
         draw_login_screen();
         cursor_place(g_width / 2, g_height / 2);
