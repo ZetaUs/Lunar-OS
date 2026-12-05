@@ -6,5 +6,4 @@ old/os.iso
 *.img
 *.elf
 *.bin
-*.h
 *.o

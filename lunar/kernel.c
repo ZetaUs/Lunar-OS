@@ -1346,7 +1346,9 @@ enum {
     VK_KEY_CHARACTER,
     VK_KEY_BACKSPACE,
     VK_KEY_ENTER,
-    VK_KEY_SHIFT
+    VK_KEY_SHIFT,
+    VK_KEY_CAPS_LOCK,
+    VK_KEY_NUM_LOCK
 };
 
 typedef struct {
@@ -1364,6 +1366,8 @@ static int g_keyboard_window_y;
 static int g_keyboard_window_w;
 static int g_keyboard_window_h;
 static int g_keyboard_shift;
+static int g_keyboard_caps_lock;
+static int g_keyboard_num_lock;
 static virtual_key g_virtual_keys[VK_MAX_KEYS];
 static int g_virtual_key_count;
 static int g_keyboard_underlay_valid;
@@ -1769,8 +1773,10 @@ static void keyboard_window_bounds(int *x, int *y, int *w, int *h)
 static void virtual_key_draw(int x, int y, int w, int h,
                              int type, char value, const char *label)
 {
-    uint32_t fill = (type == VK_KEY_SHIFT && g_keyboard_shift)
-                  ? COLOR_BRAND : RGB(246, 247, 250);
+    int active = (type == VK_KEY_SHIFT && g_keyboard_shift) ||
+                 (type == VK_KEY_CAPS_LOCK && g_keyboard_caps_lock) ||
+                 (type == VK_KEY_NUM_LOCK && g_keyboard_num_lock);
+    uint32_t fill = active ? COLOR_BRAND : RGB(246, 247, 250);
     uint32_t ink = RGB(24, 28, 38);
 
     if (g_virtual_key_count >= VK_MAX_KEYS) {
@@ -2342,6 +2348,7 @@ static int keyboard_window_covers_rect(int x, int y, int w, int h)
     return x0 < x1 && y0 < y1;
 }
 
+static void keyboard_window_refresh_if_visible(void);
 static void keyboard_window_open(void)
 {
     int default_w = g_width / 2;
