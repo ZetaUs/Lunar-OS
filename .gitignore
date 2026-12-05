@@ -7,3 +7,4 @@ old/os.iso
 *.elf
 *.bin
 *.h
+*.o
