@@ -1385,8 +1385,10 @@ static void keyboard_window_toggle_maximize(void);
 static int keyboard_window_control_at(int x, int y);
 static int keyboard_window_key_at(int x, int y);
 static int keyboard_window_title_hit(int x, int y);
+static int cursor_pick_id(int x, int y);
 static void cursor_suspend(void);
 static void cursor_resume(void);
+static void mouse_apply_motion(int dx, int dy);
 
 #define VK_MAX_KEYS 48
 #define VK_WINDOW_BUFFER_WIDTH 960
@@ -1417,8 +1419,14 @@ static int g_keyboard_shift;
 static virtual_key g_virtual_keys[VK_MAX_KEYS];
 static int g_virtual_key_count;
 static int g_keyboard_underlay_valid;
+static int g_keyboard_underlay_x;
+static int g_keyboard_underlay_y;
 static uint32_t g_keyboard_underlay[
     VK_WINDOW_BUFFER_WIDTH * VK_WINDOW_BUFFER_HEIGHT];
+static uint32_t g_keyboard_window_pixels[
+    VK_WINDOW_BUFFER_WIDTH * VK_WINDOW_BUFFER_HEIGHT];
+static int g_keyboard_render_origin_x;
+static int g_keyboard_render_origin_y;
 static int g_pwd_focus;
 static int g_caret_on = 1;
 static uint32_t g_blink_acc;
@@ -1642,6 +1650,7 @@ void cursor_draw_at_hotspot(int hot_x, int hot_y)
 static int      g_cur_x;              /* 光标热点当前屏幕坐标 */
 static int      g_cur_y;
 static int      g_cursor_active;      /* 光标是否已放置（决定能否安全擦除） */
+static int      g_cursor_suspend_depth;
 static uint32_t g_cur_under[CURSOR_SIZE * CURSOR_SIZE];  /* 光标下方背景快照 */
 
 static uint8_t  g_mouse_packet[3];    /* 正在拼装的鼠标数据包 */
@@ -1820,8 +1829,8 @@ static void virtual_key_draw(int x, int y, int w, int h,
         return;
     }
 
-    g_virtual_keys[g_virtual_key_count].x = x;
-    g_virtual_keys[g_virtual_key_count].y = y;
+    g_virtual_keys[g_virtual_key_count].x = x + g_keyboard_render_origin_x;
+    g_virtual_keys[g_virtual_key_count].y = y + g_keyboard_render_origin_y;
     g_virtual_keys[g_virtual_key_count].w = w;
     g_virtual_keys[g_virtual_key_count].h = h;
     g_virtual_keys[g_virtual_key_count].type = type;
@@ -1834,6 +1843,13 @@ static void virtual_key_draw(int x, int y, int w, int h,
                            ink, 28, w - 8, h - 6);
 }
 
+static size_t keyboard_window_underlay_index(int row, int col)
+{
+    int buffer_x = (col + g_keyboard_underlay_x) % g_keyboard_window_w;
+    int buffer_y = (row + g_keyboard_underlay_y) % g_keyboard_window_h;
+    return (size_t)buffer_y * VK_WINDOW_BUFFER_WIDTH + (size_t)buffer_x;
+}
+
 static void keyboard_window_save_underlay(void)
 {
     int x, y, w, h, row, col;
@@ -1843,9 +1859,12 @@ static void keyboard_window_save_underlay(void)
     }
 
     keyboard_window_bounds(&x, &y, &w, &h);
-    if (w > VK_WINDOW_BUFFER_WIDTH || h > VK_WINDOW_BUFFER_HEIGHT) {
+    if (w < 1 || h < 1 ||
+        w > VK_WINDOW_BUFFER_WIDTH || h > VK_WINDOW_BUFFER_HEIGHT) {
         return;
     }
+    g_keyboard_underlay_x = 0;
+    g_keyboard_underlay_y = 0;
     for (row = 0; row < h; row++) {
         int screen_y = y + row;
         if (screen_y < 0 || screen_y >= g_height) {
@@ -1854,7 +1873,7 @@ static void keyboard_window_save_underlay(void)
         for (col = 0; col < w; col++) {
             int screen_x = x + col;
             if (screen_x >= 0 && screen_x < g_width) {
-                g_keyboard_underlay[row * VK_WINDOW_BUFFER_WIDTH + col] =
+                g_keyboard_underlay[keyboard_window_underlay_index(row, col)] =
                     g_fb[(size_t)screen_y * (size_t)g_pitch + (size_t)screen_x];
             }
         }
@@ -1879,30 +1898,7 @@ static void keyboard_window_restore_underlay(void)
             int screen_x = x + col;
             if (screen_x >= 0 && screen_x < g_width) {
                 g_fb[(size_t)screen_y * (size_t)g_pitch + (size_t)screen_x] =
-                    g_keyboard_underlay[row * VK_WINDOW_BUFFER_WIDTH + col];
-            }
-        }
-    }
-    g_keyboard_underlay_valid = 0;
-}
-
-static void keyboard_window_restore_underlay_at(int x, int y, int w, int h)
-{
-    int row, col;
-
-    if (!g_keyboard_underlay_valid) {
-        return;
-    }
-    for (row = 0; row < h; row++) {
-        int screen_y = y + row;
-        if (screen_y < 0 || screen_y >= g_height) {
-            continue;
-        }
-        for (col = 0; col < w; col++) {
-            int screen_x = x + col;
-            if (screen_x >= 0 && screen_x < g_width) {
-                g_fb[(size_t)screen_y * (size_t)g_pitch + (size_t)screen_x] =
-                    g_keyboard_underlay[row * VK_WINDOW_BUFFER_WIDTH + col];
+                    g_keyboard_underlay[keyboard_window_underlay_index(row, col)];
             }
         }
     }
@@ -1929,8 +1925,9 @@ static void keyboard_window_sync_underlay(int x, int y, int w, int h)
         }
         for (px = x0; px < x1; px++) {
             if (px >= 0 && px < g_width) {
-                g_keyboard_underlay[(py - win_y) * VK_WINDOW_BUFFER_WIDTH +
-                                    (px - win_x)] =
+                int col = px - win_x;
+                int row = py - win_y;
+                g_keyboard_underlay[keyboard_window_underlay_index(row, col)] =
                     g_fb[(size_t)py * (size_t)g_pitch + (size_t)px];
             }
         }
@@ -1949,6 +1946,10 @@ static void keyboard_window_render(void)
     int ctrl_w = 46, ctrl_h = 34, ctrl_gap = 8;
     int ctrl_y;
     int ctrl_x;
+    int offscreen;
+    int saved_width = 0, saved_height = 0, saved_pitch = 0;
+    uint32_t *saved_fb = 0;
+    int row, col, shape_x, shape_w;
     uint32_t black = RGB(8, 8, 8);
     uint32_t white = RGB(255, 255, 255);
 
@@ -1963,6 +1964,27 @@ static void keyboard_window_render(void)
     }
 
     keyboard_window_save_underlay();
+
+    offscreen = !g_keyboard_window_maximized &&
+                w <= VK_WINDOW_BUFFER_WIDTH &&
+                h <= VK_WINDOW_BUFFER_HEIGHT;
+    if (offscreen) {
+        saved_fb = g_fb;
+        saved_width = g_width;
+        saved_height = g_height;
+        saved_pitch = g_pitch;
+        g_keyboard_render_origin_x = x;
+        g_keyboard_render_origin_y = y;
+        g_fb = g_keyboard_window_pixels;
+        g_width = w;
+        g_height = h;
+        g_pitch = w;
+        x = 0;
+        y = 0;
+    } else {
+        g_keyboard_render_origin_x = 0;
+        g_keyboard_render_origin_y = 0;
+    }
 
     fill_round_rect(x, y, w, h, 34, black);
     if (w > 12 && h > 12) {
@@ -2066,6 +2088,26 @@ static void keyboard_window_render(void)
                      VK_KEY_CHARACTER, ' ', "Space");
     virtual_key_draw(start_x + 6 * key_w + 2 * gap, row_y, 2 * key_w, key_h,
                      VK_KEY_ENTER, 0, "Enter");
+
+    if (offscreen) {
+        g_fb = saved_fb;
+        g_width = saved_width;
+        g_height = saved_height;
+        g_pitch = saved_pitch;
+        for (row = 0; row < h; row++) {
+            if (!round_span(row, w, h, 34, &shape_x, &shape_w)) {
+                continue;
+            }
+            uint32_t *dst = g_fb + (size_t)(g_keyboard_window_y + row) *
+                                    (size_t)g_pitch + (size_t)g_keyboard_window_x +
+                                    (size_t)shape_x;
+            const uint32_t *src = g_keyboard_window_pixels +
+                                  (size_t)row * (size_t)w + (size_t)shape_x;
+            for (col = 0; col < shape_w; col++) {
+                dst[col] = src[col];
+            }
+        }
+    }
 }
 
 static int keyboard_window_control_at(int x, int y)
@@ -2106,8 +2148,14 @@ static int keyboard_window_key_at(int x, int y)
 
 static void keyboard_window_drag_by(int dx, int dy)
 {
-    int max_x, max_y;
-    int old_x, old_y, old_w, old_h;
+    int old_x, old_y, new_x, new_y, w, h;
+    int move_x, move_y, max_x, max_y;
+    int old_overlap_x0, old_overlap_x1, old_overlap_y0, old_overlap_y1;
+    int new_overlap_x0, new_overlap_x1, new_overlap_y0, new_overlap_y1;
+    int overlap_w, overlap_h;
+    int row, col, shape_x, shape_w;
+    int new_cur_x, new_cur_y;
+    int i;
 
     if (!g_keyboard_window_dragging || g_keyboard_window_maximized) {
         return;
@@ -2115,23 +2163,205 @@ static void keyboard_window_drag_by(int dx, int dy)
 
     old_x = g_keyboard_window_x;
     old_y = g_keyboard_window_y;
-    old_w = g_keyboard_window_w;
-    old_h = g_keyboard_window_h;
+    w = g_keyboard_window_w;
+    h = g_keyboard_window_h;
+
+    max_x = g_width - w;
+    max_y = g_height - h;
+    new_x = old_x + dx;
+    new_y = old_y + dy;
+    if (new_x < 0) new_x = 0;
+    if (new_y < 0) new_y = 0;
+    if (new_x > max_x) new_x = max_x;
+    if (new_y > max_y) new_y = max_y;
+    move_x = new_x - old_x;
+    move_y = new_y - old_y;
 
     cursor_suspend();
-    keyboard_window_restore_underlay_at(old_x, old_y, old_w, old_h);
+    new_cur_x = g_cur_x + dx;
+    new_cur_y = g_cur_y + dy;
+    if (new_cur_x < 0) new_cur_x = 0;
+    if (new_cur_y < 0) new_cur_y = 0;
+    if (new_cur_x >= g_width) new_cur_x = g_width - 1;
+    if (new_cur_y >= g_height) new_cur_y = g_height - 1;
+    g_cur_x = new_cur_x;
+    g_cur_y = new_cur_y;
 
-    max_x = g_width - g_keyboard_window_w;
-    max_y = g_height - g_keyboard_window_h;
-    g_keyboard_window_x += dx;
-    g_keyboard_window_y += dy;
-    if (g_keyboard_window_x < 0) g_keyboard_window_x = 0;
-    if (g_keyboard_window_y < 0) g_keyboard_window_y = 0;
-    if (g_keyboard_window_x > max_x) g_keyboard_window_x = max_x;
-    if (g_keyboard_window_y > max_y) g_keyboard_window_y = max_y;
+    if (move_x == 0 && move_y == 0) {
+        g_cursor_id = cursor_pick_id(g_cur_x, g_cur_y);
+        cursor_resume();
+        return;
+    }
 
-    keyboard_window_save_underlay();
-    keyboard_window_render();
+    old_overlap_x0 = move_x > 0 ? move_x : 0;
+    old_overlap_x1 = move_x < 0 ? w + move_x : w;
+    old_overlap_y0 = move_y > 0 ? move_y : 0;
+    old_overlap_y1 = move_y < 0 ? h + move_y : h;
+    new_overlap_x0 = move_x < 0 ? -move_x : 0;
+    new_overlap_x1 = move_x > 0 ? w - move_x : w;
+    new_overlap_y0 = move_y < 0 ? -move_y : 0;
+    new_overlap_y1 = move_y > 0 ? h - move_y : h;
+    if (old_overlap_x1 < old_overlap_x0) old_overlap_x1 = old_overlap_x0;
+    if (old_overlap_y1 < old_overlap_y0) old_overlap_y1 = old_overlap_y0;
+    if (new_overlap_x1 < new_overlap_x0) new_overlap_x1 = new_overlap_x0;
+    if (new_overlap_y1 < new_overlap_y0) new_overlap_y1 = new_overlap_y0;
+    overlap_w = old_overlap_x1 - old_overlap_x0;
+    overlap_h = old_overlap_y1 - old_overlap_y0;
+
+    /* Move existing window pixels across the overlap, in memmove order. */
+    if (overlap_w > 0 && overlap_h > 0) {
+        int src_x = old_x + (move_x < 0 ? -move_x : 0);
+        int dst_x = new_x + (move_x < 0 ? -move_x : 0);
+        int src_y = old_y + (move_y < 0 ? -move_y : 0);
+        int dst_y = new_y + (move_y < 0 ? -move_y : 0);
+        int row_start = move_y > 0 ? overlap_h - 1 : 0;
+        int row_end = move_y > 0 ? -1 : overlap_h;
+        int row_step = move_y > 0 ? -1 : 1;
+
+        for (row = row_start; row != row_end; row += row_step) {
+            int local_y = new_overlap_y0 + row;
+            int copy_x0, copy_x1, copy_offset;
+            uint32_t *dst;
+            const uint32_t *src;
+            size_t count;
+
+            if (!round_span(local_y, w, h, 34, &shape_x, &shape_w)) {
+                continue;
+            }
+            copy_x0 = shape_x > new_overlap_x0 ? shape_x : new_overlap_x0;
+            copy_x1 = shape_x + shape_w < new_overlap_x1
+                    ? shape_x + shape_w : new_overlap_x1;
+            if (copy_x0 >= copy_x1) {
+                continue;
+            }
+            copy_offset = copy_x0 - new_overlap_x0;
+            dst = g_fb + (size_t)(dst_y + row) * (size_t)g_pitch +
+                  (size_t)(dst_x + copy_offset);
+            src = g_fb + (size_t)(src_y + row) * (size_t)g_pitch +
+                  (size_t)(src_x + copy_offset);
+            count = (size_t)(copy_x1 - copy_x0);
+
+            if (move_x > 0) {
+                dst += count - 1;
+                src += count - 1;
+                __asm__ __volatile__("std\n\trep movsl\n\tcld"
+                                     : "+D"(dst), "+S"(src), "+c"(count)
+                                     :
+                                     : "memory");
+            } else {
+                __asm__ __volatile__("cld\n\trep movsl"
+                                     : "+D"(dst), "+S"(src), "+c"(count)
+                                     :
+                                     : "memory");
+            }
+        }
+    }
+
+    /* Restore the old exposed strip after its pixels have been moved. */
+    for (row = 0; row < h; row++) {
+        uint32_t *dst = g_fb + (size_t)(old_y + row) * (size_t)g_pitch +
+                        (size_t)old_x;
+        if (row < old_overlap_y0 || row >= old_overlap_y1) {
+            for (col = 0; col < w; col++) {
+                dst[col] = g_keyboard_underlay[
+                    keyboard_window_underlay_index(row, col)];
+            }
+        } else {
+            for (col = 0; col < old_overlap_x0; col++) {
+                dst[col] = g_keyboard_underlay[
+                    keyboard_window_underlay_index(row, col)];
+            }
+            for (col = old_overlap_x1; col < w; col++) {
+                dst[col] = g_keyboard_underlay[
+                    keyboard_window_underlay_index(row, col)];
+            }
+        }
+    }
+
+    g_keyboard_underlay_x =
+        (g_keyboard_underlay_x + move_x + w) % w;
+    g_keyboard_underlay_y =
+        (g_keyboard_underlay_y + move_y + h) % h;
+
+    /* Capture background exposed at the new origin before drawing over it. */
+    for (row = 0; row < h; row++) {
+        const uint32_t *src = g_fb + (size_t)(new_y + row) * (size_t)g_pitch +
+                              (size_t)new_x;
+        if (row < new_overlap_y0 || row >= new_overlap_y1) {
+            for (col = 0; col < w; col++) {
+                g_keyboard_underlay[
+                    keyboard_window_underlay_index(row, col)] = src[col];
+            }
+        } else {
+            for (col = 0; col < new_overlap_x0; col++) {
+                g_keyboard_underlay[
+                    keyboard_window_underlay_index(row, col)] = src[col];
+            }
+            for (col = new_overlap_x1; col < w; col++) {
+                g_keyboard_underlay[
+                    keyboard_window_underlay_index(row, col)] = src[col];
+            }
+        }
+    }
+
+    for (row = new_overlap_y0; row < new_overlap_y1; row++) {
+        uint32_t *dst = g_fb + (size_t)(new_y + row) * (size_t)g_pitch +
+                        (size_t)new_x;
+        int left_end, right_start;
+
+        if (!round_span(row, w, h, 34, &shape_x, &shape_w)) {
+            shape_x = new_overlap_x0;
+            shape_w = 0;
+        }
+        left_end = shape_x < new_overlap_x1 ? shape_x : new_overlap_x1;
+        right_start = shape_x + shape_w > new_overlap_x0
+                    ? shape_x + shape_w : new_overlap_x0;
+        for (col = new_overlap_x0; col < left_end; col++) {
+            dst[col] = g_keyboard_underlay[
+                keyboard_window_underlay_index(row, col)];
+        }
+        for (col = right_start; col < new_overlap_x1; col++) {
+            dst[col] = g_keyboard_underlay[
+                keyboard_window_underlay_index(row, col)];
+        }
+    }
+
+    /* Paint only the newly exposed part of the window from its cached image. */
+    for (row = 0; row < h; row++) {
+        uint32_t *dst = g_fb + (size_t)(new_y + row) * (size_t)g_pitch +
+                        (size_t)new_x;
+        const uint32_t *src = g_keyboard_window_pixels +
+                              (size_t)row * (size_t)w;
+        if (!round_span(row, w, h, 34, &shape_x, &shape_w)) {
+            continue;
+        }
+        if (row < new_overlap_y0 || row >= new_overlap_y1) {
+            for (col = shape_x; col < shape_x + shape_w; col++) {
+                dst[col] = src[col];
+            }
+        } else {
+            int left_end = shape_x + shape_w < new_overlap_x0
+                         ? shape_x + shape_w : new_overlap_x0;
+            int right_start = shape_x > new_overlap_x1
+                            ? shape_x : new_overlap_x1;
+            for (col = shape_x; col < left_end; col++) {
+                dst[col] = src[col];
+            }
+            for (col = right_start; col < shape_x + shape_w; col++) {
+                dst[col] = src[col];
+            }
+        }
+    }
+
+    g_keyboard_window_x = new_x;
+    g_keyboard_window_y = new_y;
+    g_keyboard_render_origin_x = new_x;
+    g_keyboard_render_origin_y = new_y;
+    for (i = 0; i < g_virtual_key_count; i++) {
+        g_virtual_keys[i].x += move_x;
+        g_virtual_keys[i].y += move_y;
+    }
+    g_cursor_id = cursor_pick_id(g_cur_x, g_cur_y);
     cursor_resume();
 }
 
@@ -2180,6 +2410,8 @@ static void keyboard_window_open(void)
     if (default_w > 960) default_w = 960;
     if (default_h < 420) default_h = 420;
     if (default_h > 560) default_h = 560;
+    if (default_w > g_width) default_w = g_width;
+    if (default_h > g_height) default_h = g_height;
 
     g_keyboard_window_visible = 1;
     g_keyboard_window_minimized = 0;
@@ -2377,14 +2609,18 @@ static void cursor_place(int x, int y)
  */
 static void cursor_suspend(void)
 {
-    if (g_cursor_active) {
+    if (g_cursor_suspend_depth == 0 && g_cursor_active) {
         cursor_restore();
     }
+    g_cursor_suspend_depth++;
 }
 
 static void cursor_resume(void)
 {
-    if (g_cursor_active) {
+    if (g_cursor_suspend_depth > 0) {
+        g_cursor_suspend_depth--;
+    }
+    if (g_cursor_suspend_depth == 0 && g_cursor_active) {
         cursor_capture();
         cursor_draw_at_hotspot(g_cur_x, g_cur_y);
     }
@@ -2421,14 +2657,11 @@ static void cursor_move(int dx, int dy)
         return;
     }
 
-    cursor_restore();               /* 用旧形状、旧坐标擦除 */
-
+    cursor_suspend();
     g_cur_x     = nx;
     g_cur_y     = ny;
     g_cursor_id = new_id;
-
-    cursor_capture();               /* 用新形状、新坐标快照 */
-    cursor_draw_at_hotspot(g_cur_x, g_cur_y);
+    cursor_resume();
 }
 
 /* 10.9.14 轮询 8042 控制器，把鼠标与键盘数据分别派发
@@ -2439,13 +2672,15 @@ static void cursor_move(int dx, int dy)
 static void mouse_poll(void)
 {
     int guard;
+    int pending_dx = 0;
+    int pending_dy = 0;
 
     for (guard = 0; guard < 32; guard++) {
         uint8_t status = inb(PS2_STATUS);
         uint8_t data;
 
         if ((status & 0x01) == 0) {
-            return;                         /* 输出缓冲空，本次轮询结束 */
+            break;                          /* 输出缓冲空，本次轮询结束 */
         }
 
         data = inb(PS2_DATA);
@@ -2483,30 +2718,41 @@ static void mouse_poll(void)
                 dy -= 256;
             }
 
-            /* PS/2 的 Y 正方向是「向上」，屏幕坐标是「向下」，所以取反 */
-            if (dx != 0 || dy != 0) {
-                if (g_keyboard_window_dragging && (flags & 0x01)) {
-                    keyboard_window_drag_by(dx, -dy);
-                } else {
-                    cursor_move(dx, -dy);
-                }
-            }
-
-            /* 左键只在「按下沿」触发一次，避免按住时连续触发。
-             * 坐标用光标热点位置，即用户看到的箭头尖所指之处。 */
             {
+                int screen_dy = -dy;
                 int pressed = (flags & 0x01) != 0;
 
-                if (pressed && !g_mouse_left) {
-                    login_click(g_cur_x, g_cur_y);
+                if (pressed != g_mouse_left) {
+                    mouse_apply_motion(pending_dx, pending_dy);
+                    pending_dx = 0;
+                    pending_dy = 0;
+
+                    if (dx != 0 || screen_dy != 0) {
+                        cursor_move(dx, screen_dy);
+                    }
+                    if (pressed) {
+                        login_click(g_cur_x, g_cur_y);
+                    } else {
+                        g_keyboard_window_dragging = 0;
+                    }
+                    g_mouse_left = pressed;
+                } else {
+                    if ((pending_dx > 0 && dx < 0) ||
+                        (pending_dx < 0 && dx > 0) ||
+                        (pending_dy > 0 && screen_dy < 0) ||
+                        (pending_dy < 0 && screen_dy > 0)) {
+                        mouse_apply_motion(pending_dx, pending_dy);
+                        pending_dx = 0;
+                        pending_dy = 0;
+                    }
+                    pending_dx += dx;
+                    pending_dy += screen_dy;
                 }
-                if (!pressed && g_mouse_left) {
-                    g_keyboard_window_dragging = 0;
-                }
-                g_mouse_left = pressed;
             }
         }
     }
+
+    mouse_apply_motion(pending_dx, pending_dy);
 }
 
 /* -----------------------------------------------------------------------------
@@ -2842,6 +3088,18 @@ static void keyboard_handle(uint8_t code)
     input_char(g_key_shift ? k_keymap_shift[code] : k_keymap[code]);
 }
 
+static void mouse_apply_motion(int dx, int dy)
+{
+    if (dx == 0 && dy == 0) {
+        return;
+    }
+    if (g_mouse_left && g_keyboard_window_dragging) {
+        keyboard_window_drag_by(dx, dy);
+    } else {
+        cursor_move(dx, dy);
+    }
+}
+
 /* 10.10.9 鼠标点击分发
  *         点在密码框 -> 取得焦点；点在按钮 -> 提交；点在其余空白处 -> 失去焦点。
  *         按钮不触发 blur 是有意为之：登录按钮代表「提交当前输入」，
@@ -2938,6 +3196,11 @@ static void input_blink_reset(void)
 static void input_blink_tick(void)
 {
     uint16_t now = pit_read();
+
+    if (g_keyboard_window_dragging) {
+        g_blink_prev = now;
+        return;
+    }
 
     if (!g_pwd_focus) {
         /* 无焦点时不累计，避免重新获得焦点后立刻闪一下 */
