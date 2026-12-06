@@ -1,6 +1,7 @@
 __pycache__/
 Program/
 .vscode/
+iso/
 
 old/os.iso
 *.img
