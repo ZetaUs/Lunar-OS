@@ -2001,9 +2001,9 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 
 #define DESKTOP_BAR_HEIGHT       52
 #define DESKTOP_START_X          16
-#define DESKTOP_START_W          112
+#define DESKTOP_START_W          44
 #define DESKTOP_START_H          36
-#define DESKTOP_BROWSER_X        140
+#define DESKTOP_BROWSER_X        68
 #define DESKTOP_BROWSER_W        44
 #define DESKTOP_MENU_X           16
 #define DESKTOP_MENU_W           276
@@ -2156,8 +2156,6 @@ static void draw_desktop_screen(void)
                     g_start_menu_open ? RGB(75, 91, 119)
                                       : RGB(48, 54, 66));
     draw_logo(DESKTOP_START_X + 22, button_y + DESKTOP_START_H / 2, 24);
-    draw_string("Lunar", DESKTOP_START_X + 42, button_y + 8,
-                RGB(246, 248, 252), 20);
     fill_round_rect(DESKTOP_BROWSER_X, button_y,
                     DESKTOP_BROWSER_W, DESKTOP_START_H, 9,
                     g_browser_open ? RGB(75, 91, 119)
