@@ -90,7 +90,7 @@ $(BOOT_OBJ): $(BOOT_SRC)
 $(FONT_HEADER): ../HZK/ASC48 ../HZK/HZK48 tools/gen_hzk_font.py
 	python3 tools/gen_hzk_font.py
 
-$(LOGIN_ICON_HEADER): ../image/shutdown.png ../image/restart.png tools/gen_login_icons.py
+$(LOGIN_ICON_HEADER): ../image/shutdown.png ../image/restart.png Programs/Browser/icon.png tools/gen_login_icons.py
 	python3 tools/gen_login_icons.py
 
 $(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER) $(LOGIN_ICON_HEADER)

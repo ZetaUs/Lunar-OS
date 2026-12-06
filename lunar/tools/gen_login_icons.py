@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate compact monochrome login icons from the workspace PNG assets."""
+"""Generate compact UI icons from the workspace PNG assets."""
 
 from pathlib import Path
 import sys
@@ -10,6 +10,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT.parent / "image"
 OUTPUT = ROOT / "login_icons.h"
+SOURCES = ROOT / "Programs" / "Browser" / "icon.png"
 SIZE = 24
 ICONS = (
     ("g_shutdown_icon_alpha", "shutdown.png"),
@@ -17,8 +18,8 @@ ICONS = (
 )
 
 
-def emit_array(lines, name, values):
-    lines.append("static const unsigned char %s[%d] = {" % (name, len(values)))
+def emit_array(lines, name, values, c_type="unsigned char"):
+    lines.append("static const %s %s[%d] = {" % (c_type, name, len(values)))
     for start in range(0, len(values), 16):
         chunk = values[start:start + 16]
         lines.append("    " + ", ".join(str(value) for value in chunk) + ",")
@@ -41,6 +42,17 @@ def generate():
         image = image.resize((SIZE, SIZE), Image.LANCZOS)
         alpha = list(image.getchannel("A").get_flattened_data())
         emit_array(lines, symbol, alpha)
+
+    if not SOURCES.is_file():
+        raise FileNotFoundError("missing browser icon: %s" % SOURCES)
+    browser = Image.open(SOURCES).convert("RGBA")
+    browser = browser.resize((SIZE, SIZE), Image.LANCZOS)
+    rgba = [
+        (a << 24) | (r << 16) | (g << 8) | b
+        for r, g, b, a in browser.get_flattened_data()
+    ]
+    lines.append("#define BROWSER_ICON_SIZE %d" % SIZE)
+    emit_array(lines, "g_browser_icon_rgba", rgba, "uint32_t")
 
     content = "\n".join(lines)
     if not OUTPUT.exists() or OUTPUT.read_text(encoding="ascii") != content:

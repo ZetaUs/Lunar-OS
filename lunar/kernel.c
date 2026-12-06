@@ -2005,7 +2005,7 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 #define DESKTOP_START_W          112
 #define DESKTOP_START_H          36
 #define DESKTOP_BROWSER_X        140
-#define DESKTOP_BROWSER_W        116
+#define DESKTOP_BROWSER_W        44
 #define DESKTOP_MENU_X           16
 #define DESKTOP_MENU_Y           (DESKTOP_BAR_HEIGHT + 8)
 #define DESKTOP_MENU_W           276
@@ -2034,6 +2034,25 @@ static void browser_window_bounds(int *x, int *y, int *w, int *h)
     if (*h < 240) *h = g_height - 16;
     *x = (g_width - *w) / 2;
     *y = (g_height - *h) / 2;
+}
+
+static void draw_browser_app_icon(int x, int y)
+{
+    int row, col;
+
+    for (row = 0; row < BROWSER_ICON_SIZE; row++) {
+        for (col = 0; col < BROWSER_ICON_SIZE; col++) {
+            uint32_t rgba = g_browser_icon_rgba[row * BROWSER_ICON_SIZE + col];
+            uint32_t alpha = rgba >> 24;
+            uint32_t color = rgba & 0x00FFFFFFu;
+
+            if (alpha == 255) {
+                put_pixel(x + col, y + row, color);
+            } else if (alpha != 0) {
+                blend_pixel(x + col, y + row, color, alpha);
+            }
+        }
+    }
 }
 
 static void draw_desktop_browser(void)
@@ -2123,8 +2142,7 @@ static void draw_desktop_screen(void)
                     DESKTOP_BROWSER_W, DESKTOP_START_H, 9,
                     g_browser_open ? RGB(75, 91, 119)
                                    : RGB(48, 54, 66));
-    draw_string("浏览器", DESKTOP_BROWSER_X + 18, DESKTOP_START_Y + 8,
-                RGB(246, 248, 252), 20);
+    draw_browser_app_icon(DESKTOP_BROWSER_X + 10, DESKTOP_START_Y + 6);
 }
 
 static void desktop_redraw(void)
