@@ -207,6 +207,10 @@ static int       g_pitch;       /* 每行像素数（= pitch 字节 / 4） */
 static int       g_bpp;         /* 每像素位数（帧缓冲标签原样记录，仅用于显示） */
 static const uint8_t *g_acpi_rsdp;
 static uint32_t g_acpi_rsdp_size;
+static int g_desktop_active;
+static int g_start_menu_open;
+static int g_programs_menu_open;
+static int g_browser_open;
 
 /* -----------------------------------------------------------------------------
  * 5. 颜色工具
@@ -1334,6 +1338,11 @@ static void keyboard_handle(uint8_t code);
 static void keyboard_led_update(void);
 static void login_click(int x, int y);
 static void login_submit(void);
+static void desktop_enter(void);
+static void desktop_click(int x, int y);
+static int desktop_control_at(int x, int y);
+static void system_power_off(void);
+static void system_restart(void);
 static void input_blink_tick(void);
 static void keyboard_window_render(void);
 static void keyboard_window_open(void);
@@ -1988,6 +1997,266 @@ static void login_hotzones(int pwd_x, int pwd_y, int pwd_w, int pwd_h,
 static int inside(int x, int y, int rx, int ry, int rw, int rh)
 {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+#define DESKTOP_BAR_HEIGHT       52
+#define DESKTOP_START_X          16
+#define DESKTOP_START_Y          8
+#define DESKTOP_START_W          112
+#define DESKTOP_START_H          36
+#define DESKTOP_BROWSER_X        140
+#define DESKTOP_BROWSER_W        116
+#define DESKTOP_MENU_X           16
+#define DESKTOP_MENU_Y           (DESKTOP_BAR_HEIGHT + 8)
+#define DESKTOP_MENU_W           276
+#define DESKTOP_MENU_ROW_H       44
+#define DESKTOP_MENU_PAD         10
+#define DESKTOP_PROGRAMS_W       220
+#define DESKTOP_PROGRAMS_H       72
+
+static int desktop_programs_x(void)
+{
+    int x = DESKTOP_MENU_X + DESKTOP_MENU_W + 8;
+
+    if (x + DESKTOP_PROGRAMS_W > g_width - 8) {
+        x = g_width - DESKTOP_PROGRAMS_W - 8;
+    }
+    return x < 8 ? 8 : x;
+}
+
+static void browser_window_bounds(int *x, int *y, int *w, int *h)
+{
+    *w = g_width - 64;
+    if (*w > 760) *w = 760;
+    if (*w < 320) *w = g_width - 16;
+    *h = g_height - 96;
+    if (*h > 520) *h = 520;
+    if (*h < 240) *h = g_height - 16;
+    *x = (g_width - *w) / 2;
+    *y = (g_height - *h) / 2;
+}
+
+static void draw_desktop_browser(void)
+{
+    int x, y, w, h;
+
+    browser_window_bounds(&x, &y, &w, &h);
+    fill_round_rect(x, y, w, h, 12, RGB(248, 249, 252));
+    draw_round_rect(x, y, w, h, 12, RGB(108, 116, 130));
+    fill_round_rect(x + 1, y + 1, w - 2, 42, 11, RGB(232, 235, 241));
+    fill_rect(x + 1, y + 32, w - 2, 11, RGB(232, 235, 241));
+    draw_string("浏览器", x + 18, y + 12, RGB(34, 39, 49), 20);
+    fill_round_rect(x + w - 42, y + 7, 30, 28, 7, RGB(225, 76, 82));
+    draw_string("x", x + w - 32, y + 10, RGB(255, 255, 255), 20);
+
+    fill_round_rect(x + 14, y + 54, w - 28, 34, 8, RGB(255, 255, 255));
+    draw_round_rect(x + 14, y + 54, w - 28, 34, 8, RGB(208, 213, 221));
+    draw_string("about:blank", x + 26, y + 62, RGB(91, 99, 112), 18);
+
+    fill_round_rect(x + 14, y + 100, w - 28, h - 114, 7,
+                    RGB(255, 255, 255));
+    draw_string_center("浏览器功能尚未实现", x + w / 2, y + h / 2,
+                       RGB(115, 122, 134), 24);
+}
+
+static void draw_desktop_start_menu(void)
+{
+    int menu_height = DESKTOP_MENU_PAD * 2 + 3 * DESKTOP_MENU_ROW_H;
+    int row_y = DESKTOP_MENU_Y + DESKTOP_MENU_PAD;
+
+    fill_round_rect(DESKTOP_MENU_X, DESKTOP_MENU_Y,
+                    DESKTOP_MENU_W, menu_height, 12, RGB(247, 248, 251));
+    draw_round_rect(DESKTOP_MENU_X, DESKTOP_MENU_Y,
+                    DESKTOP_MENU_W, menu_height, 12, RGB(194, 200, 210));
+
+    fill_round_rect(DESKTOP_MENU_X + 8, row_y + 2,
+                    DESKTOP_MENU_W - 16, DESKTOP_MENU_ROW_H - 4, 7,
+                    g_programs_menu_open ? RGB(225, 232, 244)
+                                         : RGB(239, 241, 245));
+    draw_string("所有程序", DESKTOP_MENU_X + 24, row_y + 11,
+                RGB(39, 45, 56), 20);
+    draw_string(">", DESKTOP_MENU_X + DESKTOP_MENU_W - 30, row_y + 12,
+                RGB(105, 112, 124), 18);
+
+    fill_rect(DESKTOP_MENU_X + 16, row_y + DESKTOP_MENU_ROW_H,
+              DESKTOP_MENU_W - 32, 1, RGB(218, 222, 229));
+
+    row_y += DESKTOP_MENU_ROW_H + 4;
+    draw_string("关机", DESKTOP_MENU_X + 24, row_y + 11,
+                RGB(39, 45, 56), 20);
+    row_y += DESKTOP_MENU_ROW_H;
+    draw_string("重启", DESKTOP_MENU_X + 24, row_y + 11,
+                RGB(39, 45, 56), 20);
+
+    if (g_programs_menu_open) {
+        int sub_x = desktop_programs_x();
+        int sub_y = DESKTOP_MENU_Y + DESKTOP_MENU_PAD;
+
+        fill_round_rect(sub_x, sub_y, DESKTOP_PROGRAMS_W,
+                        DESKTOP_PROGRAMS_H, 10, RGB(247, 248, 251));
+        draw_round_rect(sub_x, sub_y, DESKTOP_PROGRAMS_W,
+                        DESKTOP_PROGRAMS_H, 10, RGB(194, 200, 210));
+        draw_string("暂无程序", sub_x + 18, sub_y + 25,
+                    RGB(115, 122, 134), 20);
+    }
+}
+
+static void draw_desktop_screen(void)
+{
+    draw_background();
+    if (g_browser_open) {
+        draw_desktop_browser();
+    }
+    if (g_start_menu_open) {
+        draw_desktop_start_menu();
+    }
+
+    fill_rect(0, 0, g_width, DESKTOP_BAR_HEIGHT, RGB(30, 34, 43));
+    fill_rect(0, DESKTOP_BAR_HEIGHT - 1, g_width, 1, RGB(67, 73, 84));
+    fill_round_rect(DESKTOP_START_X, DESKTOP_START_Y,
+                    DESKTOP_START_W, DESKTOP_START_H, 9,
+                    g_start_menu_open ? RGB(75, 91, 119)
+                                      : RGB(48, 54, 66));
+    draw_string("Lunar", DESKTOP_START_X + 18, DESKTOP_START_Y + 8,
+                RGB(246, 248, 252), 20);
+    fill_round_rect(DESKTOP_BROWSER_X, DESKTOP_START_Y,
+                    DESKTOP_BROWSER_W, DESKTOP_START_H, 9,
+                    g_browser_open ? RGB(75, 91, 119)
+                                   : RGB(48, 54, 66));
+    draw_string("浏览器", DESKTOP_BROWSER_X + 18, DESKTOP_START_Y + 8,
+                RGB(246, 248, 252), 20);
+}
+
+static void desktop_redraw(void)
+{
+    cursor_suspend();
+    draw_desktop_screen();
+    cursor_resume();
+}
+
+static void desktop_enter(void)
+{
+    cursor_suspend();
+    g_keyboard_window_visible = 0;
+    g_keyboard_window_minimized = 0;
+    g_keyboard_window_maximized = 0;
+    g_keyboard_window_dragging = 0;
+    g_virtual_key_count = 0;
+    g_keyboard_underlay_valid = 0;
+    g_pwd_focus = 0;
+    g_start_menu_open = 0;
+    g_programs_menu_open = 0;
+    g_browser_open = 0;
+    g_desktop_active = 1;
+    draw_desktop_screen();
+    cursor_resume();
+    serial_puts("[lunar] desktop rendered\r\n");
+}
+
+static int desktop_control_at(int x, int y)
+{
+    if (inside(x, y, DESKTOP_START_X, DESKTOP_START_Y,
+               DESKTOP_START_W, DESKTOP_START_H) ||
+        inside(x, y, DESKTOP_BROWSER_X, DESKTOP_START_Y,
+               DESKTOP_BROWSER_W, DESKTOP_START_H)) {
+        return 1;
+    }
+
+    if (g_start_menu_open) {
+        int row_y = DESKTOP_MENU_Y + DESKTOP_MENU_PAD;
+        int menu_height = DESKTOP_MENU_PAD * 2 + 3 * DESKTOP_MENU_ROW_H;
+
+        if (inside(x, y, DESKTOP_MENU_X, row_y,
+                   DESKTOP_MENU_W, DESKTOP_MENU_ROW_H) ||
+            inside(x, y, DESKTOP_MENU_X, row_y + DESKTOP_MENU_ROW_H + 4,
+                   DESKTOP_MENU_W, 2 * DESKTOP_MENU_ROW_H)) {
+            return 1;
+        }
+        if (g_programs_menu_open &&
+            inside(x, y, desktop_programs_x(), row_y,
+                   DESKTOP_PROGRAMS_W, DESKTOP_PROGRAMS_H)) {
+            return 1;
+        }
+        if (inside(x, y, DESKTOP_MENU_X, DESKTOP_MENU_Y,
+                   DESKTOP_MENU_W, menu_height)) {
+            return 1;
+        }
+    }
+
+    if (g_browser_open) {
+        int x0, y0, w, h;
+
+        browser_window_bounds(&x0, &y0, &w, &h);
+        if (inside(x, y, x0 + w - 42, y0 + 7, 30, 28)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void desktop_click(int x, int y)
+{
+    int row_y = DESKTOP_MENU_Y + DESKTOP_MENU_PAD;
+
+    if (g_start_menu_open) {
+        if (inside(x, y, DESKTOP_MENU_X, row_y,
+                   DESKTOP_MENU_W, DESKTOP_MENU_ROW_H)) {
+            g_programs_menu_open = !g_programs_menu_open;
+            desktop_redraw();
+            return;
+        }
+        if (inside(x, y, DESKTOP_MENU_X, row_y + DESKTOP_MENU_ROW_H + 4,
+                   DESKTOP_MENU_W, DESKTOP_MENU_ROW_H)) {
+            system_power_off();
+            return;
+        }
+        if (inside(x, y, DESKTOP_MENU_X,
+                   row_y + 2 * DESKTOP_MENU_ROW_H + 4,
+                   DESKTOP_MENU_W, DESKTOP_MENU_ROW_H)) {
+            system_restart();
+            return;
+        }
+        if (g_programs_menu_open &&
+            inside(x, y, desktop_programs_x(), row_y,
+                   DESKTOP_PROGRAMS_W, DESKTOP_PROGRAMS_H)) {
+            return;
+        }
+    }
+
+    if (inside(x, y, DESKTOP_START_X, DESKTOP_START_Y,
+               DESKTOP_START_W, DESKTOP_START_H)) {
+        g_start_menu_open = !g_start_menu_open;
+        g_programs_menu_open = 0;
+        desktop_redraw();
+        return;
+    }
+    if (inside(x, y, DESKTOP_BROWSER_X, DESKTOP_START_Y,
+               DESKTOP_BROWSER_W, DESKTOP_START_H)) {
+        g_browser_open = !g_browser_open;
+        g_start_menu_open = 0;
+        g_programs_menu_open = 0;
+        desktop_redraw();
+        return;
+    }
+    if (g_browser_open) {
+        int x0, y0, w, h;
+
+        browser_window_bounds(&x0, &y0, &w, &h);
+        if (inside(x, y, x0 + w - 42, y0 + 7, 30, 28)) {
+            g_browser_open = 0;
+            desktop_redraw();
+            return;
+        }
+        if (inside(x, y, x0, y0, w, h)) {
+            return;
+        }
+    }
+
+    if (g_start_menu_open || g_programs_menu_open) {
+        g_start_menu_open = 0;
+        g_programs_menu_open = 0;
+        desktop_redraw();
+    }
 }
 
 static int login_action_at(int x, int y)
@@ -2779,6 +3048,10 @@ static void keyboard_window_virtual_key_press(int index)
 /* 10.9.9 根据光标热点所在区域选择光标形状 */
 static int cursor_pick_id(int x, int y)
 {
+    if (g_desktop_active) {
+        return desktop_control_at(x, y) ? CURSOR_HAND : CURSOR_ARROW;
+    }
+
     if (keyboard_window_control_at(x, y) >= 0 ||
         keyboard_window_key_at(x, y) >= 0) {
         return CURSOR_HAND;
@@ -3229,11 +3502,14 @@ static void input_backspace(void)
  *         空输入不校验，直接聚焦密码框让用户开始输入——这比弹一句错误更友好。
  *         校验通过/失败都先打印到串口，方便在 QEMU 里确认逻辑确实跑到了。
  *
- *         密码正确时目前只打印标记，还没有「进入桌面」这一步：
- *         后续接入文件系统与桌面环境后，在这里调用 desktop_enter() 之类的入口。
+ *         验证成功后切换到桌面，失败时保留登录页并提示错误。
  */
 static void login_submit(void)
 {
+    if (g_desktop_active) {
+        return;
+    }
+
     if (g_pwd_len == 0) {
         if (!g_pwd_focus) {
             g_pwd_focus = 1;
@@ -3247,7 +3523,7 @@ static void login_submit(void)
     if (password_verify()) {
         serial_puts("[lunar] password ok, login accepted\r\n");
         g_login_error = 0;
-        error_render();
+        desktop_enter();
         return;
     }
 
@@ -3784,6 +4060,9 @@ static void keyboard_handle(uint8_t code)
     if (code == 0xEE) {             /* Echo，不是按键 */
         return;
     }
+    if (g_desktop_active) {
+        return;
+    }
 
     if (code == 0xE0) {             /* 扩展键前缀，下一字节属于扩展键 */
         g_key_ext = 1;
@@ -3922,6 +4201,11 @@ static void login_click(int x, int y)
     int action;
     int control;
     int key_index;
+
+    if (g_desktop_active) {
+        desktop_click(x, y);
+        return;
+    }
 
     if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
         control = keyboard_window_control_at(x, y);
