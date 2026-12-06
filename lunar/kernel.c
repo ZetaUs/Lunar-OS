@@ -40,6 +40,13 @@ static inline uint8_t inb(uint16_t port)
     return value;
 }
 
+static inline uint16_t inw(uint16_t port)
+{
+    uint16_t value;
+    __asm__ __volatile__("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
 static inline void outw(uint16_t port, uint16_t value)
 {
     __asm__ __volatile__("outw %0, %1" : : "a"(value), "Nd"(port));
@@ -198,6 +205,8 @@ static int       g_width;       /* 屏幕宽度（像素） */
 static int       g_height;      /* 屏幕高度（像素） */
 static int       g_pitch;       /* 每行像素数（= pitch 字节 / 4） */
 static int       g_bpp;         /* 每像素位数（帧缓冲标签原样记录，仅用于显示） */
+static const uint8_t *g_acpi_rsdp;
+static uint32_t g_acpi_rsdp_size;
 
 /* -----------------------------------------------------------------------------
  * 5. 颜色工具
@@ -3247,13 +3256,482 @@ static void login_submit(void)
     error_render();
 }
 
-/* QEMU/PC 兼容的 ACPI 关机请求；命令成功时虚拟机立即退出。 */
+typedef struct {
+    uint64_t address;
+    uint8_t address_space;
+    uint8_t bit_width;
+} acpi_register;
+
+static uint16_t acpi_read_u16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t acpi_read_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t acpi_read_u64(const uint8_t *p)
+{
+    return (uint64_t)acpi_read_u32(p) |
+           ((uint64_t)acpi_read_u32(p + 4) << 32);
+}
+
+static int acpi_bytes_equal(const uint8_t *a, const char *b, int length)
+{
+    int i;
+
+    for (i = 0; i < length; i++) {
+        if (a[i] != (uint8_t)b[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int acpi_checksum_valid(const uint8_t *data, uint32_t length)
+{
+    uint8_t sum = 0;
+    uint32_t i;
+
+    for (i = 0; i < length; i++) {
+        sum = (uint8_t)(sum + data[i]);
+    }
+    return sum == 0;
+}
+
+static int acpi_rsdp_valid(const uint8_t *rsdp, uint32_t available)
+{
+    uint32_t length;
+
+    if (rsdp == 0 || available < 20 ||
+        !acpi_bytes_equal(rsdp, "RSD PTR ", 8) ||
+        !acpi_checksum_valid(rsdp, 20)) {
+        return 0;
+    }
+    if (rsdp[15] < 2) {
+        return 1;
+    }
+    if (available < 36) {
+        return 0;
+    }
+    length = acpi_read_u32(rsdp + 20);
+    return length >= 36 && length <= available &&
+           acpi_checksum_valid(rsdp, length);
+}
+
+static const uint8_t *acpi_find_rsdp(void)
+{
+    uint32_t address;
+
+    if (acpi_rsdp_valid(g_acpi_rsdp, g_acpi_rsdp_size)) {
+        return g_acpi_rsdp;
+    }
+
+    for (address = 0xE0000; address < 0x100000; address += 16) {
+        const uint8_t *candidate = (const uint8_t *)(size_t)address;
+        uint32_t available = 0x100000 - address;
+
+        if (acpi_rsdp_valid(candidate, available)) {
+            g_acpi_rsdp = candidate;
+            g_acpi_rsdp_size = available;
+            return candidate;
+        }
+    }
+    return 0;
+}
+
+static const uint8_t *acpi_valid_table(uint64_t address, const char *signature)
+{
+    const uint8_t *table;
+    uint32_t length;
+
+    if (address < 0x1000 || address > 0xFFFFFFFFu - 36u) {
+        return 0;
+    }
+    table = (const uint8_t *)(size_t)address;
+    length = acpi_read_u32(table + 4);
+    if (length < 36 || length > 0x01000000u ||
+        address + length > 0x100000000ull ||
+        !acpi_bytes_equal(table, signature, 4) ||
+        !acpi_checksum_valid(table, length)) {
+        return 0;
+    }
+    return table;
+}
+
+static const uint8_t *acpi_root_table(const uint8_t *rsdp)
+{
+    const uint8_t *root;
+    uint64_t address;
+
+    if (rsdp == 0) {
+        return 0;
+    }
+    if (rsdp[15] >= 2 && acpi_read_u32(rsdp + 20) >= 36) {
+        address = acpi_read_u64(rsdp + 24);
+        root = acpi_valid_table(address, "XSDT");
+        if (root != 0) {
+            return root;
+        }
+    }
+    address = acpi_read_u32(rsdp + 16);
+    return acpi_valid_table(address, "RSDT");
+}
+
+static const uint8_t *acpi_find_table(const uint8_t *root,
+                                      const char *signature)
+{
+    uint32_t length, entry_size, offset;
+
+    if (root == 0) {
+        return 0;
+    }
+    length = acpi_read_u32(root + 4);
+    entry_size = acpi_bytes_equal(root, "XSDT", 4) ? 8 : 4;
+    if (length < 36 || (length - 36) % entry_size != 0) {
+        return 0;
+    }
+    for (offset = 36; offset < length; offset += entry_size) {
+        uint64_t address = entry_size == 8
+                         ? acpi_read_u64(root + offset)
+                         : acpi_read_u32(root + offset);
+        const uint8_t *table = acpi_valid_table(address, signature);
+
+        if (table != 0) {
+            return table;
+        }
+    }
+    return 0;
+}
+
+static int aml_read_integer(const uint8_t *aml, size_t end, size_t *position,
+                            uint64_t *value)
+{
+    uint8_t opcode;
+
+    if (*position >= end) {
+        return 0;
+    }
+    opcode = aml[(*position)++];
+    if (opcode == 0x00) {
+        *value = 0;
+        return 1;
+    }
+    if (opcode == 0x01) {
+        *value = 1;
+        return 1;
+    }
+    if (opcode == 0xFF) {
+        *value = 0xFFFFFFFFFFFFFFFFull;
+        return 1;
+    }
+    if (opcode == 0x0A) {
+        if (*position + 1 > end) return 0;
+        *value = aml[(*position)++];
+        return 1;
+    }
+    if (opcode == 0x0B) {
+        if (*position + 2 > end) return 0;
+        *value = acpi_read_u16(aml + *position);
+        *position += 2;
+        return 1;
+    }
+    if (opcode == 0x0C) {
+        if (*position + 4 > end) return 0;
+        *value = acpi_read_u32(aml + *position);
+        *position += 4;
+        return 1;
+    }
+    if (opcode == 0x0E) {
+        if (*position + 8 > end) return 0;
+        *value = acpi_read_u64(aml + *position);
+        *position += 8;
+        return 1;
+    }
+    return 0;
+}
+
+static int acpi_find_s5(const uint8_t *dsdt, uint8_t *sleep_a,
+                        uint8_t *sleep_b)
+{
+    uint32_t length, i;
+
+    if (dsdt == 0) {
+        return 0;
+    }
+    length = acpi_read_u32(dsdt + 4);
+    for (i = 36; i + 6 < length; i++) {
+        uint32_t name, package_start, body, package_end;
+        uint32_t package_length, follow, j;
+        size_t position;
+        uint64_t value_a, value_b;
+
+        if (dsdt[i] != 0x08) {
+            continue;
+        }
+        name = i + 1;
+        while (name < length && (dsdt[name] == 0x5C || dsdt[name] == 0x5E)) {
+            name++;
+        }
+        if (name + 5 >= length ||
+            !acpi_bytes_equal(dsdt + name, "_S5_", 4) ||
+            dsdt[name + 4] != 0x12) {
+            continue;
+        }
+
+        package_start = name + 5;
+        follow = dsdt[package_start] >> 6;
+        package_length = follow == 0
+                       ? dsdt[package_start] & 0x3F
+                       : dsdt[package_start] & 0x0F;
+        if (follow > 3 || package_start + follow >= length) {
+            continue;
+        }
+        for (j = 0; j < follow; j++) {
+            package_length |= (uint32_t)dsdt[package_start + 1 + j]
+                              << (4 + 8 * j);
+        }
+        body = package_start + follow + 1;
+        package_end = package_start + package_length;
+        if (package_end > length || body >= package_end ||
+            dsdt[body++] < 2) {
+            continue;
+        }
+        position = body;
+        if (!aml_read_integer(dsdt, package_end, &position, &value_a) ||
+            !aml_read_integer(dsdt, package_end, &position, &value_b) ||
+            value_a > 7 || value_b > 7) {
+            continue;
+        }
+        *sleep_a = (uint8_t)value_a;
+        *sleep_b = (uint8_t)value_b;
+        return 1;
+    }
+    return 0;
+}
+
+static int acpi_get_register(const uint8_t *fadt, uint32_t legacy_offset,
+                             uint32_t extended_offset, acpi_register *reg)
+{
+    uint32_t length = acpi_read_u32(fadt + 4);
+    uint64_t address = 0;
+    uint8_t address_space = 1;
+    uint8_t bit_width = 0;
+
+    if (length >= extended_offset + 12) {
+        const uint8_t *gas = fadt + extended_offset;
+        uint64_t extended_address = acpi_read_u64(gas + 4);
+
+        if (extended_address != 0 && gas[1] >= 16) {
+            address = extended_address;
+            address_space = gas[0];
+            bit_width = gas[1];
+        }
+    }
+    if (address == 0 && length >= legacy_offset + 4 && length > 89) {
+        address = acpi_read_u32(fadt + legacy_offset);
+        bit_width = (uint8_t)(fadt[89] * 8);
+    }
+    if (address == 0 || bit_width < 16 ||
+        (address_space != 0 && address_space != 1) ||
+        (address_space == 0 && address > 0xFFFFFFFFu - 2u) ||
+        (address_space == 1 && address > 0xFFFD)) {
+        return 0;
+    }
+    reg->address = address;
+    reg->address_space = address_space;
+    reg->bit_width = bit_width;
+    return 1;
+}
+
+static int acpi_register_read(const acpi_register *reg, uint16_t *value)
+{
+    if (reg->address_space == 1) {
+        *value = inw((uint16_t)reg->address);
+    } else {
+        *value = *(volatile uint16_t *)(size_t)reg->address;
+    }
+    return 1;
+}
+
+static int acpi_register_write(const acpi_register *reg, uint16_t value)
+{
+    if (reg->address_space == 1) {
+        outw((uint16_t)reg->address, value);
+    } else {
+        *(volatile uint16_t *)(size_t)reg->address = value;
+    }
+    return 1;
+}
+
+static int acpi_gas_write_byte(const uint8_t *gas, uint8_t value)
+{
+    uint64_t address = acpi_read_u64(gas + 4);
+
+    if (gas[0] == 1 && address <= 0xFFFF) {
+        outb((uint16_t)address, value);
+        return 1;
+    }
+    if (gas[0] == 0 && address <= 0xFFFFFFFFu) {
+        *(volatile uint8_t *)(size_t)address = value;
+        return 1;
+    }
+    return 0;
+}
+
+static const uint8_t *acpi_find_fadt(void)
+{
+    return acpi_find_table(acpi_root_table(acpi_find_rsdp()), "FACP");
+}
+
+static int acpi_enter_s5(void)
+{
+    const uint8_t *fadt = acpi_find_fadt();
+    const uint8_t *dsdt;
+    acpi_register pm1a, pm1b;
+    uint16_t control_a, control_b;
+    uint8_t sleep_a, sleep_b;
+    uint32_t fadt_length;
+    uint64_t dsdt_address;
+
+    if (fadt == 0) {
+        serial_puts("[lunar] ACPI FADT not found\r\n");
+        return 0;
+    }
+    fadt_length = acpi_read_u32(fadt + 4);
+    if (fadt_length >= 148 && acpi_read_u64(fadt + 140) != 0) {
+        dsdt_address = acpi_read_u64(fadt + 140);
+    } else if (fadt_length >= 44) {
+        dsdt_address = acpi_read_u32(fadt + 40);
+    } else {
+        return 0;
+    }
+    dsdt = acpi_valid_table(dsdt_address, "DSDT");
+    if (dsdt == 0 || !acpi_find_s5(dsdt, &sleep_a, &sleep_b)) {
+        serial_puts("[lunar] ACPI S5 sleep type not found\r\n");
+        return 0;
+    }
+    if (!acpi_get_register(fadt, 64, 172, &pm1a)) {
+        serial_puts("[lunar] ACPI PM1a control register not found\r\n");
+        return 0;
+    }
+    if (!acpi_register_read(&pm1a, &control_a)) {
+        return 0;
+    }
+    if ((control_a & 1) == 0) {
+        uint32_t smi_command;
+        uint8_t acpi_enable;
+        uint32_t timeout;
+
+        if (fadt_length < 53) {
+            return 0;
+        }
+        smi_command = acpi_read_u32(fadt + 48);
+        acpi_enable = fadt[52];
+        if (smi_command == 0 || smi_command > 0xFFFF || acpi_enable == 0) {
+            return 0;
+        }
+        outb((uint16_t)smi_command, acpi_enable);
+        for (timeout = 0; timeout < 1000000; timeout++) {
+            if (acpi_register_read(&pm1a, &control_a) && (control_a & 1)) {
+                break;
+            }
+        }
+        if ((control_a & 1) == 0) {
+            serial_puts("[lunar] ACPI mode could not be enabled\r\n");
+            return 0;
+        }
+    }
+
+    {
+        uint16_t sleep_control_a =
+            (uint16_t)((control_a & ~((7u << 10) | (1u << 13))) |
+                       ((uint16_t)sleep_a << 10) | (1u << 13));
+
+        if (acpi_get_register(fadt, 68, 184, &pm1b) &&
+            acpi_register_read(&pm1b, &control_b)) {
+            uint16_t sleep_control_b =
+                (uint16_t)((control_b & ~((7u << 10) | (1u << 13))) |
+                           ((uint16_t)sleep_b << 10) | (1u << 13));
+            acpi_register_write(&pm1b, sleep_control_b);
+        }
+        acpi_register_write(&pm1a, sleep_control_a);
+    }
+    serial_puts("[lunar] ACPI S5 shutdown requested\r\n");
+    return 1;
+}
+
+static int acpi_reset(void)
+{
+    const uint8_t *fadt = acpi_find_fadt();
+    uint32_t length, flags;
+
+    if (fadt == 0) {
+        return 0;
+    }
+    length = acpi_read_u32(fadt + 4);
+    if (length < 129) {
+        return 0;
+    }
+    flags = acpi_read_u32(fadt + 112);
+    if ((flags & (1u << 10)) == 0) {
+        return 0;
+    }
+    return acpi_gas_write_byte(fadt + 116, fadt[128]);
+}
+
+static void transition_animation(const char *message)
+{
+    int cx = g_width / 2;
+    int radius = g_height < 600 ? 20 : 26;
+    int text_height = fit_font_height(message, 48, g_width - 64, 48);
+    int cy = g_height / 2 - (28 + text_height) / 2;
+    int margin = radius + DOT_RADIUS + 3;
+    int elapsed = 0;
+    int frame = 0;
+    int text_y = cy + radius + 28;
+
+    cursor_suspend();
+    g_keyboard_window_visible = 0;
+    g_keyboard_window_minimized = 0;
+    g_keyboard_window_maximized = 0;
+    g_keyboard_window_dragging = 0;
+    g_virtual_key_count = 0;
+    g_keyboard_underlay_valid = 0;
+
+    draw_background();
+    draw_spinner(cx, cy, radius, frame);
+    draw_string_center_fit(message, cx, text_y, COLOR_TEXT_LIGHT,
+                           48, g_width - 64, 48);
+
+    while (elapsed < 3000) {
+        int delay = 90;
+
+        if (delay > 3000 - elapsed) {
+            delay = 3000 - elapsed;
+        }
+        pit_wait_ms(delay);
+        elapsed += delay;
+        if (elapsed < 3000) {
+            background_rect(cx - margin, cy - margin, margin * 2, margin * 2);
+            draw_spinner(cx, cy, radius, ++frame);
+        }
+    }
+}
+
 static void system_power_off(void)
 {
+    transition_animation("正在关机");
     serial_puts("[lunar] requesting power off\r\n");
-    outw(0x0604, 0x2000);       /* QEMU ACPI power button */
-    outw(0xB004, 0x2000);       /* Bochs/QEMU legacy power port */
-    outw(0x4004, 0x3400);       /* Older QEMU power port */
+    acpi_enter_s5();
+
+    /* Keep platform-specific fallbacks for older QEMU/Bochs machines. */
+    outw(0x0604, 0x2000);
+    outw(0xB004, 0x2000);
+    outw(0x4004, 0x3400);
 
     serial_puts("[lunar] power off request was not handled; CPU halted\r\n");
     for (;;) {
@@ -3261,12 +3739,16 @@ static void system_power_off(void)
     }
 }
 
-/* 先尝试 8042 键盘控制器复位，再用 QEMU/PC 的 CF9 reset control。 */
 static void system_restart(void)
 {
     uint32_t timeout = 1000000;
 
+    transition_animation("正在重启");
     serial_puts("[lunar] requesting restart\r\n");
+    if (acpi_reset()) {
+        serial_puts("[lunar] ACPI reset requested\r\n");
+    }
+
     while (timeout > 0 && (inb(0x64) & 0x02)) {
         timeout--;
     }
@@ -3570,11 +4052,15 @@ void kmain(uint32_t mb_info_addr)
     mb2_info *info = (mb2_info *)(size_t)mb_info_addr;
     mb2_tag  *tag;
     uint32_t  offset;
+    const uint8_t *rsdp_old = 0;
+    const uint8_t *rsdp_new = 0;
+    uint32_t rsdp_old_size = 0;
+    uint32_t rsdp_new_size = 0;
 
     serial_init();
     serial_puts("[lunar] entered 64-bit long mode\r\n");
 
-    /* 11.1 遍历所有 Multiboot2 标签，寻找 type = 8 的帧缓冲标签 */
+    /* 11.1 遍历 Multiboot2 标签，寻找帧缓冲与 ACPI RSDP 信息 */
     tag = (mb2_tag *)((uint8_t *)info + 8);
     for (offset = 8; offset < info->total_size; ) {
         if (tag->type == 8) {
@@ -3595,7 +4081,12 @@ void kmain(uint32_t mb_info_addr)
             serial_puts(" bpp=");
             serial_putu((uint64_t)fb->framebuffer_bpp);
             serial_puts("\r\n");
-            break;
+        } else if (tag->type == 14 && tag->size >= 28) {
+            rsdp_old = (const uint8_t *)tag + 8;
+            rsdp_old_size = tag->size - 8;
+        } else if (tag->type == 15 && tag->size >= 44) {
+            rsdp_new = (const uint8_t *)tag + 8;
+            rsdp_new_size = tag->size - 8;
         }
         if (tag->type == 0) {
             break;                              /* 结束标签 */
@@ -3603,6 +4094,19 @@ void kmain(uint32_t mb_info_addr)
         /* 标签按 8 字节对齐向后推进 */
         offset += (tag->size + 7) & ~7u;
         tag = (mb2_tag *)((uint8_t *)info + offset);
+    }
+
+    if (acpi_rsdp_valid(rsdp_new, rsdp_new_size)) {
+        g_acpi_rsdp = rsdp_new;
+        g_acpi_rsdp_size = rsdp_new_size;
+    } else if (acpi_rsdp_valid(rsdp_old, rsdp_old_size)) {
+        g_acpi_rsdp = rsdp_old;
+        g_acpi_rsdp_size = rsdp_old_size;
+    }
+    if (acpi_find_rsdp() != 0) {
+        serial_puts("[lunar] ACPI RSDP found\r\n");
+    } else {
+        serial_puts("[lunar] ACPI RSDP not found; using power-port fallback\r\n");
     }
 
     /* 11.2 若 GRUB 未提供帧缓冲，则回退到 QEMU Bochs VBE 默认线性帧缓冲地址，

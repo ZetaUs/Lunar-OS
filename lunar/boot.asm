@@ -4,7 +4,7 @@
 ; 适用环境：GRUB 引导 + Multiboot2 规范 + x86-64 (GCC -m64 / NASM elf64)
 ;
 ; 本文件职责：
-;   1. 在文件最前面放置合法的 Multiboot2 头（含帧缓冲请求标签）
+;   1. 在文件最前面放置合法的 Multiboot2 头（含帧缓冲与 ACPI 信息请求）
 ;   2. 在 32 位保护模式下手工构建 PML4 -> PDPT -> PD 四级分页恒等映射
 ;      （用 2MB 大页，覆盖 0 ~ 4GB，保证线性帧缓冲物理地址可直接访问）
 ;   3. 开启 PAE、设置 EFER MSR 的 LME 位、打开 CR0.PG 分页
@@ -29,7 +29,7 @@ PT_TOTAL    equ 0x6000          ; 需要清零的页表总字节数（PML4+PDPT+
 ; Multiboot2 头
 ;   字段：magic / architecture / header_length / checksum
 ;   标签 5：帧缓冲请求（宽高为 0 = 无偏好，由 GRUB 选择最高可用分辨率）
-;   标签 0：结束标签
+;   标签 1：请求 ACPI RSDP 信息；标签 0：结束标签
 ;   注意：该段必须位于 ELF 文件前 32768 字节内，且 8 字节对齐。
 ;   这里直接把头部放在 .text 段的最前面：链接后它紧跟在 ELF 头之后，
 ;   在原生 ELF64 与 PE 转换链路下都能落在文件前部，最稳妥。
@@ -52,6 +52,14 @@ mb2_header_start:
     dd 32                                           ; 期望色深（32 位 BGRA）
 
     ; ---- 标签必须 8 字节对齐：上面标签长 20 字节，这里补 4 字节 ----
+    align 8
+
+    ; ---- 请求 Multiboot2 提供 ACPI RSDP，供内核执行标准 ACPI 电源操作 ----
+    dw 1                                            ; 标签类型 = 1（信息请求）
+    dw 1                                            ; 可选：无 ACPI 时允许继续启动
+    dd 16                                           ; 大小 = 标签头 8 + 两个 u32 类型
+    dd 14                                           ; ACPI RSDP（旧版）
+    dd 15                                           ; ACPI RSDP（新版）
     align 8
 
     ; ---- 标签 0：结束标签 ----
