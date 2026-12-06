@@ -211,6 +211,8 @@ static int g_desktop_active;
 static int g_start_menu_open;
 static int g_programs_menu_open;
 static int g_browser_open;
+static int g_browser_minimized;
+static int g_browser_maximized;
 
 /* -----------------------------------------------------------------------------
  * 5. 颜色工具
@@ -2012,6 +2014,15 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 #define DESKTOP_PROGRAMS_W       220
 #define DESKTOP_PROGRAMS_H       72
 #define DESKTOP_MENU_HEIGHT      (DESKTOP_MENU_PAD * 2 + 3 * DESKTOP_MENU_ROW_H)
+#define BROWSER_CONTROL_W        30
+#define BROWSER_CONTROL_H        28
+
+enum {
+    BROWSER_CONTROL_NONE = -1,
+    BROWSER_CONTROL_MINIMIZE,
+    BROWSER_CONTROL_MAXIMIZE,
+    BROWSER_CONTROL_CLOSE
+};
 
 static int desktop_bar_y(void)
 {
@@ -2042,6 +2053,14 @@ static int desktop_programs_x(void)
 
 static void browser_window_bounds(int *x, int *y, int *w, int *h)
 {
+    if (g_browser_maximized) {
+        *x = 8;
+        *y = 8;
+        *w = g_width - 16;
+        *h = g_height - DESKTOP_BAR_HEIGHT - 16;
+        return;
+    }
+
     *w = g_width - 64;
     if (*w > 760) *w = 760;
     if (*w < 320) *w = g_width - 16;
@@ -2050,6 +2069,28 @@ static void browser_window_bounds(int *x, int *y, int *w, int *h)
     if (*h < 240) *h = g_height - 16;
     *x = (g_width - *w) / 2;
     *y = (g_height - *h) / 2;
+}
+
+static int browser_control_at(int x, int y)
+{
+    int win_x, win_y, win_w, win_h;
+    int control_y;
+
+    browser_window_bounds(&win_x, &win_y, &win_w, &win_h);
+    control_y = win_y + 7;
+    if (inside(x, y, win_x + win_w - 102, control_y,
+               BROWSER_CONTROL_W, BROWSER_CONTROL_H)) {
+        return BROWSER_CONTROL_MINIMIZE;
+    }
+    if (inside(x, y, win_x + win_w - 70, control_y,
+               BROWSER_CONTROL_W, BROWSER_CONTROL_H)) {
+        return BROWSER_CONTROL_MAXIMIZE;
+    }
+    if (inside(x, y, win_x + win_w - 38, control_y,
+               BROWSER_CONTROL_W, BROWSER_CONTROL_H)) {
+        return BROWSER_CONTROL_CLOSE;
+    }
+    return BROWSER_CONTROL_NONE;
 }
 
 static void draw_browser_app_icon(int x, int y)
@@ -2074,15 +2115,31 @@ static void draw_browser_app_icon(int x, int y)
 static void draw_desktop_browser(void)
 {
     int x, y, w, h;
+    int controls_y;
+    int control_x;
+    uint32_t control_color = RGB(63, 70, 82);
 
     browser_window_bounds(&x, &y, &w, &h);
-    fill_round_rect(x, y, w, h, 12, RGB(248, 249, 252));
-    draw_round_rect(x, y, w, h, 12, RGB(108, 116, 130));
-    fill_round_rect(x + 1, y + 1, w - 2, 42, 11, RGB(232, 235, 241));
-    fill_rect(x + 1, y + 32, w - 2, 11, RGB(232, 235, 241));
+    fill_round_rect(x, y, w, h, 18, RGB(248, 249, 252));
+    draw_round_rect(x, y, w, h, 18, RGB(108, 116, 130));
+    fill_round_rect(x + 1, y + 1, w - 2, 42, 18, RGB(232, 235, 241));
+    fill_rect(x + 1, y + 30, w - 2, 13, RGB(232, 235, 241));
     draw_string("浏览器", x + 18, y + 12, RGB(34, 39, 49), 20);
-    fill_round_rect(x + w - 42, y + 7, 30, 28, 7, RGB(225, 76, 82));
-    draw_string("x", x + w - 32, y + 10, RGB(255, 255, 255), 20);
+
+    controls_y = y + 7;
+    control_x = x + w - 102;
+    fill_rect(control_x + 9, controls_y + 19, 12, 2, control_color);
+
+    control_x += 32;
+    draw_round_rect(control_x + 9, controls_y + 8, 12, 12, 2, control_color);
+
+    control_x += 32;
+    fill_round_rect(control_x, controls_y, BROWSER_CONTROL_W,
+                    BROWSER_CONTROL_H, 8, RGB(225, 76, 82));
+    draw_action_line(control_x + 10, controls_y + 9,
+                     control_x + 20, controls_y + 19, RGB(255, 255, 255));
+    draw_action_line(control_x + 20, controls_y + 9,
+                     control_x + 10, controls_y + 19, RGB(255, 255, 255));
 
     fill_round_rect(x + 14, y + 54, w - 28, 34, 8, RGB(255, 255, 255));
     draw_round_rect(x + 14, y + 54, w - 28, 34, 8, RGB(208, 213, 221));
@@ -2142,7 +2199,7 @@ static void draw_desktop_screen(void)
     int button_y = bar_y + 8;
 
     draw_background();
-    if (g_browser_open) {
+    if (g_browser_open && !g_browser_minimized) {
         draw_desktop_browser();
     }
     if (g_start_menu_open) {
@@ -2183,6 +2240,8 @@ static void desktop_enter(void)
     g_start_menu_open = 0;
     g_programs_menu_open = 0;
     g_browser_open = 0;
+    g_browser_minimized = 0;
+    g_browser_maximized = 0;
     g_desktop_active = 1;
     draw_desktop_screen();
     cursor_resume();
@@ -2219,11 +2278,8 @@ static int desktop_control_at(int x, int y)
         }
     }
 
-    if (g_browser_open) {
-        int x0, y0, w, h;
-
-        browser_window_bounds(&x0, &y0, &w, &h);
-        if (inside(x, y, x0 + w - 42, y0 + 7, 30, 28)) {
+    if (g_browser_open && !g_browser_minimized) {
+        if (browser_control_at(x, y) != BROWSER_CONTROL_NONE) {
             return 1;
         }
     }
@@ -2269,18 +2325,35 @@ static void desktop_click(int x, int y)
     }
     if (inside(x, y, DESKTOP_BROWSER_X, desktop_start_y(),
                DESKTOP_BROWSER_W, DESKTOP_START_H)) {
-        g_browser_open = !g_browser_open;
+        if (!g_browser_open) {
+            g_browser_open = 1;
+            g_browser_maximized = 0;
+        }
+        g_browser_minimized = 0;
         g_start_menu_open = 0;
         g_programs_menu_open = 0;
         desktop_redraw();
         return;
     }
-    if (g_browser_open) {
+    if (g_browser_open && !g_browser_minimized) {
         int x0, y0, w, h;
+        int control = browser_control_at(x, y);
 
         browser_window_bounds(&x0, &y0, &w, &h);
-        if (inside(x, y, x0 + w - 42, y0 + 7, 30, 28)) {
+        if (control == BROWSER_CONTROL_MINIMIZE) {
+            g_browser_minimized = 1;
+            desktop_redraw();
+            return;
+        }
+        if (control == BROWSER_CONTROL_MAXIMIZE) {
+            g_browser_maximized = !g_browser_maximized;
+            desktop_redraw();
+            return;
+        }
+        if (control == BROWSER_CONTROL_CLOSE) {
             g_browser_open = 0;
+            g_browser_minimized = 0;
+            g_browser_maximized = 0;
             desktop_redraw();
             return;
         }
