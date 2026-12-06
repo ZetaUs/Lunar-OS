@@ -1378,6 +1378,7 @@ static void keyboard_window_toggle_maximize(void);
 static int keyboard_window_control_at(int x, int y);
 static int keyboard_window_key_at(int x, int y);
 static int keyboard_window_title_hit(int x, int y);
+static int keyboard_window_covers_rect(int x, int y, int w, int h);
 static int cursor_pick_id(int x, int y);
 static void cursor_suspend(void);
 static void cursor_resume(void);
@@ -1393,7 +1394,7 @@ static void desktop_tray_redraw(void);
 static void desktop_network_poll(void);
 static void keyboard_window_sync_underlay(int x, int y, int w, int h);
 
-#define VK_MAX_KEYS 48
+#define VK_MAX_KEYS 64
 #define VK_WINDOW_BUFFER_WIDTH 960
 #define VK_WINDOW_BUFFER_HEIGHT 560
 
@@ -2059,6 +2060,7 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 #define BROWSER_CONTROL_H        28
 #define TRAY_POPUP_W             236
 #define TRAY_POPUP_H             80
+#define TRAY_POPUP_MINIMIZED_H   122
 #define NETWORK_POPUP_W          284
 #define NETWORK_POPUP_H          100
 #define VOLUME_POPUP_W           260
@@ -2096,6 +2098,18 @@ static int desktop_clock_x(void)
     return desktop_expand_x() - DESKTOP_CLOCK_W - 8;
 }
 
+static int tray_popup_minimized_count(void)
+{
+    return (g_browser_open && g_browser_minimized) +
+           (g_keyboard_window_visible && g_keyboard_window_minimized);
+}
+
+static int tray_popup_height(void)
+{
+    return tray_popup_minimized_count() > 0
+         ? TRAY_POPUP_MINIMIZED_H : TRAY_POPUP_H;
+}
+
 static int desktop_tray_x(void)
 {
     return desktop_clock_x() -
@@ -2109,6 +2123,16 @@ static int desktop_tray_button_x(int index)
            (DESKTOP_TRAY_BUTTON_W + DESKTOP_TRAY_GAP);
 }
 
+static void draw_desktop_clock(void)
+{
+    int button_y = desktop_start_y();
+
+    draw_string(g_clock_time, desktop_clock_x(), button_y + 3,
+                RGB(246, 248, 252), 16);
+    draw_string(g_clock_date, desktop_clock_x(), button_y + 23,
+                RGB(224, 232, 238), 16);
+}
+
 static int tray_popup_x(void)
 {
     return g_width - TRAY_POPUP_W - 12;
@@ -2116,9 +2140,34 @@ static int tray_popup_x(void)
 
 static int tray_popup_y(void)
 {
-    int y = desktop_bar_y() - TRAY_POPUP_H - 8;
+    int y = desktop_bar_y() - tray_popup_height() - 8;
 
     return y < 8 ? 8 : y;
+}
+
+static int tray_popup_program_x(int index)
+{
+    return tray_popup_x() + 12 + index * 56;
+}
+
+static int tray_popup_program_at(int x, int y)
+{
+    int item_x;
+    int item = 0;
+
+    if (g_browser_open && g_browser_minimized) {
+        item_x = tray_popup_program_x(item++);
+        if (inside(x, y, item_x, tray_popup_y() + 10, 48, 48)) {
+            return 0;
+        }
+    }
+    if (g_keyboard_window_visible && g_keyboard_window_minimized) {
+        item_x = tray_popup_program_x(item);
+        if (inside(x, y, item_x, tray_popup_y() + 10, 48, 48)) {
+            return 1;
+        }
+    }
+    return -1;
 }
 
 static int network_popup_x(void)
@@ -2377,16 +2426,21 @@ static void browser_address_render(void)
 static void browser_address_refresh(void)
 {
     int win_x, win_y, win_w, win_h;
+    int address_overlapped;
 
     if (!g_desktop_active || !g_browser_open || g_browser_minimized) {
         return;
     }
     browser_window_bounds(&win_x, &win_y, &win_w, &win_h);
+    address_overlapped =
+        g_keyboard_window_visible && !g_keyboard_window_minimized &&
+        keyboard_window_covers_rect(win_x + 14, win_y + 54,
+                                    win_w - 28, 80);
     cursor_suspend();
     browser_address_render();
     keyboard_window_sync_underlay(win_x + 14, win_y + 54,
                                   win_w - 28, 80);
-    if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
+    if (address_overlapped) {
         keyboard_window_render();
     }
     cursor_resume();
@@ -2541,10 +2595,7 @@ static void draw_desktop_tray(void)
     draw_string(g_ime_chinese ? "中" : "En", x + 27, button_y + 12,
                 RGB(246, 248, 252), 16);
 
-    draw_string(g_clock_time, desktop_clock_x(), button_y + 3,
-                RGB(246, 248, 252), 16);
-    draw_string(g_clock_date, desktop_clock_x(), button_y + 23,
-                RGB(224, 232, 238), 16);
+    draw_desktop_clock();
 }
 
 static void draw_tray_popup(void)
@@ -2552,14 +2603,39 @@ static void draw_tray_popup(void)
     int x = tray_popup_x();
     int y = tray_popup_y();
 
-    fill_round_rect(x, y, TRAY_POPUP_W, TRAY_POPUP_H, 12,
+    fill_round_rect(x, y, TRAY_POPUP_W, tray_popup_height(), 12,
                     RGB(247, 248, 251));
-    draw_round_rect(x, y, TRAY_POPUP_W, TRAY_POPUP_H, 12,
+    draw_round_rect(x, y, TRAY_POPUP_W, tray_popup_height(), 12,
                     RGB(194, 200, 210));
-    fill_round_rect(x + 10, y + 12, 56, 56, 10, RGB(232, 235, 241));
-    draw_rgba_icon(g_protection_icon_rgba, PROTECTION_ICON_SIZE,
-                   x + 22, y + 24);
-    draw_string("安全中心", x + 78, y + 30, RGB(39, 45, 56), 18);
+    if (tray_popup_minimized_count() > 0) {
+        int item = 0;
+        int icon_x;
+        int icon_y = y + 10;
+
+        if (g_browser_open && g_browser_minimized) {
+            icon_x = tray_popup_program_x(item++);
+            fill_round_rect(icon_x, icon_y, 48, 48, 9,
+                            RGB(232, 235, 241));
+            draw_rgba_icon(g_browser_icon_rgba, BROWSER_ICON_SIZE,
+                           icon_x + 8, icon_y + 8);
+        }
+        if (g_keyboard_window_visible && g_keyboard_window_minimized) {
+            icon_x = tray_popup_program_x(item);
+            fill_round_rect(icon_x, icon_y, 48, 48, 9,
+                            RGB(232, 235, 241));
+            draw_rgba_icon(g_keyboard_icon_rgba, TRAY_ICON_SIZE,
+                           icon_x + 12, icon_y + 12);
+        }
+        fill_round_rect(x + 10, y + 70, 40, 40, 9,
+                        RGB(232, 235, 241));
+        draw_rgba_icon(g_protection_icon_rgba, PROTECTION_ICON_SIZE,
+                       x + 18, y + 78);
+    } else {
+        fill_round_rect(x + (TRAY_POPUP_W - 56) / 2, y + 12, 56, 56, 10,
+                        RGB(232, 235, 241));
+        draw_rgba_icon(g_protection_icon_rgba, PROTECTION_ICON_SIZE,
+                       x + (TRAY_POPUP_W - 32) / 2, y + 24);
+    }
 }
 
 static void draw_network_popup(void)
@@ -2571,7 +2647,7 @@ static void draw_network_popup(void)
                     RGB(247, 248, 251));
     draw_round_rect(x, y, NETWORK_POPUP_W, NETWORK_POPUP_H, 12,
                     RGB(194, 200, 210));
-    draw_string("网络（QEMU NAT）", x + 16, y + 12,
+    draw_string("网络（NAT）", x + 16, y + 12,
                 RGB(39, 45, 56), 18);
     if (g_network_lease && g_network_link_up) {
         draw_string("已获取 DHCP 地址", x + 16, y + 40,
@@ -2877,16 +2953,37 @@ static void desktop_tray_redraw(void)
     if (!g_desktop_active) {
         return;
     }
-    if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
-        desktop_redraw();
-        return;
-    }
     x = desktop_tray_x();
     y = desktop_bar_y() + 2;
     w = desktop_expand_x() - x - 4;
+    if (g_keyboard_window_visible && !g_keyboard_window_minimized &&
+        keyboard_window_covers_rect(x, y, w, DESKTOP_BAR_HEIGHT - 2)) {
+        return;
+    }
     cursor_suspend();
     fill_rect(x, y, w, DESKTOP_BAR_HEIGHT - 2, RGB(0, 88, 106));
     draw_desktop_tray();
+    cursor_resume();
+}
+
+static void desktop_clock_redraw(void)
+{
+    int x, y;
+
+    if (!g_desktop_active) {
+        return;
+    }
+    x = desktop_clock_x();
+    y = desktop_bar_y() + 2;
+    if (g_keyboard_window_visible && !g_keyboard_window_minimized &&
+        keyboard_window_covers_rect(x, y, DESKTOP_CLOCK_W,
+                                    DESKTOP_BAR_HEIGHT - 2)) {
+        return;
+    }
+    cursor_suspend();
+    fill_rect(x, y, DESKTOP_CLOCK_W, DESKTOP_BAR_HEIGHT - 2,
+              RGB(0, 88, 106));
+    draw_desktop_clock();
     cursor_resume();
 }
 
@@ -2968,7 +3065,7 @@ static void desktop_clock_poll(void)
     }
     g_desktop_clock_acc -= PIT_HZ;
     if (rtc_update_strings()) {
-        desktop_tray_redraw();
+        desktop_clock_redraw();
     }
 }
 
@@ -3009,6 +3106,9 @@ static void desktop_enter(void)
 static int desktop_control_at(int x, int y)
 {
     if (desktop_tray_button_at(x, y) >= 0 ||
+        (g_tray_open &&
+         inside(x, y, tray_popup_x(), tray_popup_y(),
+                TRAY_POPUP_W, tray_popup_height())) ||
         (g_network_popup_open &&
          inside(x, y, network_popup_x(), network_popup_y(),
                 NETWORK_POPUP_W, NETWORK_POPUP_H)) ||
@@ -3124,6 +3224,27 @@ static void desktop_click(int x, int y)
         }
     }
 
+    if (g_tray_open) {
+        int minimized_program = tray_popup_program_at(x, y);
+
+        if (minimized_program == 0) {
+            g_browser_minimized = 0;
+            g_browser_was_minimized = 0;
+            g_show_desktop_active = 0;
+            g_browser_address_focus = 1;
+            g_tray_open = 0;
+            desktop_redraw();
+            return;
+        }
+        if (minimized_program == 1) {
+            g_keyboard_window_minimized = 0;
+            g_keyboard_underlay_valid = 0;
+            g_tray_open = 0;
+            desktop_redraw();
+            return;
+        }
+    }
+
     if (inside(x, y, DESKTOP_START_X, desktop_start_y(),
                DESKTOP_START_W, DESKTOP_START_H)) {
         g_start_menu_open = !g_start_menu_open;
@@ -3221,7 +3342,7 @@ static void desktop_click(int x, int y)
     }
     if (g_tray_open) {
         if (inside(x, y, tray_popup_x(), tray_popup_y(),
-                   TRAY_POPUP_W, TRAY_POPUP_H)) {
+                   TRAY_POPUP_W, tray_popup_height())) {
             return;
         }
         g_tray_open = 0;
@@ -3434,6 +3555,7 @@ static void keyboard_window_render(void)
     static const char row_bottom[] = "zxcvbnm";
     int x, y, w, h;
     int content_w, key_w, key_h, gap = 8;
+    int main_x, main_w, pad_x, pad_y, pad_step;
     int row_y, i, total_w, start_x;
     int ctrl_w = 46, ctrl_h = 34, ctrl_gap = 8;
     int ctrl_y;
@@ -3508,10 +3630,13 @@ static void keyboard_window_render(void)
                      ctrl_y + 24, white);
 
     content_w = w - 56;
-    key_w = (content_w - 9 * gap) / 10;
+    key_w = (content_w - 13 * gap) / 14;
     if (key_w < 18) {
         key_w = 18;
     }
+    main_x = x + 28;
+    main_w = 10 * key_w + 9 * gap;
+    pad_x = main_x + main_w + gap;
     key_h = (h - 130 - 4 * gap) / 5;
     if (key_h > 58) {
         key_h = 58;
@@ -3520,10 +3645,12 @@ static void keyboard_window_render(void)
         key_h = 28;
     }
     row_y = y + 88;
+    pad_y = row_y;
+    pad_step = key_h + gap;
     g_virtual_key_count = 0;
 
     total_w = 10 * key_w + 9 * gap;
-    start_x = x + (w - total_w) / 2;
+    start_x = main_x + (main_w - total_w) / 2;
     for (i = 0; i < 10; i++) {
         char label[2];
         label[0] = digits[i];
@@ -3545,7 +3672,7 @@ static void keyboard_window_render(void)
 
     row_y += key_h + gap;
     total_w = 9 * key_w + 8 * gap;
-    start_x = x + (w - total_w) / 2;
+    start_x = main_x + (main_w - total_w) / 2;
     for (i = 0; i < 9; i++) {
         char label[2];
         label[0] = (g_keyboard_shift ^ g_keyboard_caps_lock)
@@ -3558,7 +3685,7 @@ static void keyboard_window_render(void)
 
     row_y += key_h + gap;
     total_w = 7 * key_w + 6 * gap + gap + 2 * key_w;
-    start_x = x + (w - total_w) / 2;
+    start_x = main_x + (main_w - total_w) / 2;
     for (i = 0; i < 7; i++) {
         char label[2];
         label[0] = (g_keyboard_shift ^ g_keyboard_caps_lock)
@@ -3573,7 +3700,7 @@ static void keyboard_window_render(void)
 
     row_y += key_h + gap;
     total_w = 10 * key_w + 5 * gap;
-    start_x = x + (w - total_w) / 2;
+    start_x = main_x + (main_w - total_w) / 2;
     virtual_key_draw(start_x, row_y, key_w, key_h,
                      VK_KEY_NUM_LOCK, 0, "Num");
     virtual_key_draw(start_x + key_w + gap, row_y, key_w, key_h,
@@ -3589,6 +3716,44 @@ static void keyboard_window_render(void)
     virtual_key_draw(start_x + 8 * key_w + 5 * gap, row_y,
                      2 * key_w, key_h,
                      VK_KEY_ENTER, 0, "Enter");
+
+    virtual_key_draw(pad_x, pad_y, key_w, key_h,
+                     VK_KEY_CHARACTER, '/', "/");
+    virtual_key_draw(pad_x + key_w + gap, pad_y, key_w, key_h,
+                     VK_KEY_CHARACTER, '*', "*");
+    virtual_key_draw(pad_x + 2 * (key_w + gap), pad_y, key_w, key_h,
+                     VK_KEY_CHARACTER, '-', "-");
+
+    virtual_key_draw(pad_x, pad_y + pad_step, key_w, key_h,
+                     VK_KEY_CHARACTER, '7', "7");
+    virtual_key_draw(pad_x + key_w + gap, pad_y + pad_step, key_w, key_h,
+                     VK_KEY_CHARACTER, '8', "8");
+    virtual_key_draw(pad_x + 2 * (key_w + gap), pad_y + pad_step,
+                     key_w, key_h, VK_KEY_CHARACTER, '9', "9");
+    virtual_key_draw(pad_x + 3 * (key_w + gap), pad_y + pad_step,
+                     key_w, 2 * key_h + gap, VK_KEY_CHARACTER, '+', "+");
+
+    virtual_key_draw(pad_x, pad_y + 2 * pad_step, key_w, key_h,
+                     VK_KEY_CHARACTER, '4', "4");
+    virtual_key_draw(pad_x + key_w + gap, pad_y + 2 * pad_step,
+                     key_w, key_h, VK_KEY_CHARACTER, '5', "5");
+    virtual_key_draw(pad_x + 2 * (key_w + gap), pad_y + 2 * pad_step,
+                     key_w, key_h, VK_KEY_CHARACTER, '6', "6");
+
+    virtual_key_draw(pad_x, pad_y + 3 * pad_step, key_w, key_h,
+                     VK_KEY_CHARACTER, '1', "1");
+    virtual_key_draw(pad_x + key_w + gap, pad_y + 3 * pad_step,
+                     key_w, key_h, VK_KEY_CHARACTER, '2', "2");
+    virtual_key_draw(pad_x + 2 * (key_w + gap), pad_y + 3 * pad_step,
+                     key_w, key_h, VK_KEY_CHARACTER, '3', "3");
+
+    virtual_key_draw(pad_x, pad_y + 4 * pad_step,
+                     2 * key_w + gap, key_h,
+                     VK_KEY_CHARACTER, '0', "0");
+    virtual_key_draw(pad_x + 2 * (key_w + gap), pad_y + 4 * pad_step,
+                     key_w, key_h, VK_KEY_CHARACTER, '.', ".");
+    virtual_key_draw(pad_x + 3 * (key_w + gap), pad_y + 4 * pad_step,
+                     key_w, key_h, VK_KEY_ENTER, 0, "Ent");
 
     if (offscreen) {
         g_fb = saved_fb;
@@ -4338,8 +4503,9 @@ static void mouse_poll(void)
                     }
                     if (pressed) {
                         login_click(g_cur_x, g_cur_y);
-                    } else {
+                    } else if (g_keyboard_window_dragging) {
                         g_keyboard_window_dragging = 0;
+                        desktop_tray_redraw();
                     }
                     g_mouse_left = pressed;
                 } else {
@@ -5117,6 +5283,27 @@ static void system_restart(void)
     }
 }
 
+static char keypad_character(uint8_t code)
+{
+    switch (code) {
+    case 0x37: return '*';
+    case 0x47: return '7';
+    case 0x48: return '8';
+    case 0x49: return '9';
+    case 0x4A: return '-';
+    case 0x4B: return '4';
+    case 0x4C: return '5';
+    case 0x4D: return '6';
+    case 0x4E: return '+';
+    case 0x4F: return '1';
+    case 0x50: return '2';
+    case 0x51: return '3';
+    case 0x52: return '0';
+    case 0x53: return '.';
+    default: return 0;
+    }
+}
+
 static void desktop_keyboard_handle(uint8_t code)
 {
     uint8_t make;
@@ -5148,6 +5335,8 @@ static void desktop_keyboard_handle(uint8_t code)
             }
         } else if (code == 0x1C) {
             browser_address_commit();
+        } else if (code == 0x35 && g_browser_address_focus) {
+            browser_address_input('/');
         }
         return;
     }
@@ -5199,6 +5388,13 @@ static void desktop_keyboard_handle(uint8_t code)
     }
     if (!g_browser_address_focus || !g_browser_open || g_browser_minimized) {
         return;
+    }
+    {
+        char c = keypad_character(code);
+        if (c != 0) {
+            browser_address_input(c);
+            return;
+        }
     }
     if (code == 0x0E) {
         browser_address_backspace();
@@ -5301,39 +5497,14 @@ static void keyboard_handle(uint8_t code)
         g_key_scroll_down = 1;
         return;
     }
-    if (code == 0x37) {             /* 小键盘 * */
-        input_char('*');
-        return;
-    }
-    if (code == 0x4A) {
-        input_char('-');
-        return;
-    }
-    if (code == 0x4E) {
-        input_char('+');
-        return;
+    {
+        char c = keypad_character(code);
+        if (c != 0) {
+            input_char(c);
+            return;
+        }
     }
     if (code >= 0x47 && code <= 0x53) {
-        if (g_keyboard_num_lock) {
-            char digit = 0;
-            switch (code) {
-            case 0x47: digit = '7'; break;
-            case 0x48: digit = '8'; break;
-            case 0x49: digit = '9'; break;
-            case 0x4B: digit = '4'; break;
-            case 0x4C: digit = '5'; break;
-            case 0x4D: digit = '6'; break;
-            case 0x4F: digit = '1'; break;
-            case 0x50: digit = '2'; break;
-            case 0x51: digit = '3'; break;
-            case 0x52: digit = '0'; break;
-            case 0x53: digit = '.'; break;
-            default: break;
-            }
-            if (digit != 0) {
-                input_char(digit);
-            }
-        }
         return;
     }
     if (code >= 0x3A) {
@@ -5477,6 +5648,8 @@ static void input_blink_tick(void)
     }
 
     if (g_desktop_active) {
+        int win_x, win_y, win_w, win_h;
+
         if (!g_browser_address_focus || !g_browser_open ||
             g_browser_minimized) {
             g_blink_prev = now;
@@ -5488,7 +5661,16 @@ static void input_blink_tick(void)
         if (g_blink_acc >= BLINK_TICKS) {
             g_blink_acc -= BLINK_TICKS;
             g_caret_on = !g_caret_on;
-            browser_address_refresh();
+            browser_window_bounds(&win_x, &win_y, &win_w, &win_h);
+            if (g_keyboard_window_visible &&
+                !g_keyboard_window_minimized &&
+                keyboard_window_covers_rect(win_x + 14, win_y + 54,
+                                            win_w - 28, 80)) {
+                return;
+            }
+            cursor_suspend();
+            browser_address_render();
+            cursor_resume();
         }
         return;
     }

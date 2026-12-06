@@ -39,6 +39,7 @@ typedef unsigned long long net_e1000_u64;
 #define NET_E1000_TIMEOUT         1000000U
 #define NET_E1000_DHCP_XID        0x4C554E41U
 #define NET_E1000_U32_MAX         0xFFFFFFFFU
+#define NET_E1000_CTRL_SLU        (1U << 6)
 
 #define NET_E1000_DHCP_DISCOVER   1U
 #define NET_E1000_DHCP_OFFER      2U
@@ -729,6 +730,10 @@ int net_e1000_init(void)
     }
     if (i == NET_E1000_TIMEOUT || !net_e1000_read_mac())
         return 0;
+
+    net_e1000_write_reg(NET_E1000_REG_CTRL,
+                        net_e1000_read_reg(NET_E1000_REG_CTRL) |
+                        NET_E1000_CTRL_SLU);
 
     if (!net_e1000_setup_rings())
         return 0;
