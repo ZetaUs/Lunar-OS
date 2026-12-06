@@ -90,7 +90,15 @@ $(BOOT_OBJ): $(BOOT_SRC)
 $(FONT_HEADER): ../HZK/ASC48 ../HZK/HZK48 tools/gen_hzk_font.py
 	python3 tools/gen_hzk_font.py
 
-$(LOGIN_ICON_HEADER): ../image/shutdown.png ../image/restart.png Programs/Browser/icon.png tools/gen_login_icons.py
+$(LOGIN_ICON_HEADER): ../image/shutdown.png ../image/restart.png \
+                      ../image/expand.png ../image/Protection.png \
+                      ../image/WIFI/WIFI-ON.png ../image/WIFI/WIFI-OFF.png \
+                      ../image/WIFI/WIFI-ERROR.png ../image/Volume/0%.png \
+                      ../image/Volume/25%.png ../image/Volume/50%.png \
+                      ../image/Volume/100%.png ../image/keyboard.png \
+                      Programs/Browser/icon.png \
+                      Programs/Input\ Method/icon.png \
+                      tools/gen_login_icons.py
 	python3 tools/gen_login_icons.py
 
 $(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER) $(LOGIN_ICON_HEADER)

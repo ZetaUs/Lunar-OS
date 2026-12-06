@@ -11,6 +11,19 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT.parent / "image"
 OUTPUT = ROOT / "login_icons.h"
 BROWSER_ICON_SOURCE = ROOT / "Programs" / "Browser" / "icon.png"
+EXPAND_ICON_SOURCE = SOURCE_DIR / "expand.png"
+PROTECTION_ICON_SOURCE = SOURCE_DIR / "Protection.png"
+TRAY_ICON_SOURCES = (
+    ("g_wifi_on_icon_rgba", SOURCE_DIR / "WIFI" / "WIFI-ON.png"),
+    ("g_wifi_off_icon_rgba", SOURCE_DIR / "WIFI" / "WIFI-OFF.png"),
+    ("g_wifi_error_icon_rgba", SOURCE_DIR / "WIFI" / "WIFI-ERROR.png"),
+    ("g_volume_0_icon_rgba", SOURCE_DIR / "Volume" / "0%.png"),
+    ("g_volume_25_icon_rgba", SOURCE_DIR / "Volume" / "25%.png"),
+    ("g_volume_50_icon_rgba", SOURCE_DIR / "Volume" / "50%.png"),
+    ("g_volume_100_icon_rgba", SOURCE_DIR / "Volume" / "100%.png"),
+    ("g_keyboard_icon_rgba", SOURCE_DIR / "keyboard.png"),
+    ("g_input_method_icon_rgba", ROOT / "Programs" / "Input Method" / "icon.png"),
+)
 SIZE = 24
 ICONS = (
     ("g_shutdown_icon_alpha", "shutdown.png"),
@@ -54,11 +67,50 @@ def generate():
     lines.append("#define BROWSER_ICON_SIZE %d" % SIZE)
     emit_array(lines, "g_browser_icon_rgba", rgba, "uint32_t")
 
+    if not EXPAND_ICON_SOURCE.is_file():
+        raise FileNotFoundError("missing expand icon: %s" % EXPAND_ICON_SOURCE)
+    expand = Image.open(EXPAND_ICON_SOURCE).convert("RGBA")
+    expand = expand.resize((SIZE, SIZE), Image.LANCZOS)
+    lines.append("#define EXPAND_ICON_SIZE %d" % SIZE)
+    emit_array(lines, "g_expand_icon_alpha",
+               list(expand.getchannel("A").get_flattened_data()))
+
+    if not PROTECTION_ICON_SOURCE.is_file():
+        raise FileNotFoundError("missing protection icon: %s" % PROTECTION_ICON_SOURCE)
+    protection = Image.open(PROTECTION_ICON_SOURCE).convert("RGBA")
+    bounds = protection.getchannel("A").getbbox()
+    if bounds is None:
+        raise ValueError("protection icon has no visible pixels: %s"
+                         % PROTECTION_ICON_SOURCE)
+    protection = protection.crop(bounds)
+    protection.thumbnail((28, 28), Image.LANCZOS)
+    canvas = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    canvas.alpha_composite(
+        protection,
+        ((32 - protection.width) // 2, (32 - protection.height) // 2))
+    pixels = [
+        (a << 24) | (r << 16) | (g << 8) | b
+        for r, g, b, a in canvas.get_flattened_data()
+    ]
+    lines.append("#define PROTECTION_ICON_SIZE 32")
+    emit_array(lines, "g_protection_icon_rgba", pixels, "uint32_t")
+
+    lines.append("#define TRAY_ICON_SIZE %d" % SIZE)
+    for symbol, path in TRAY_ICON_SOURCES:
+        if not path.is_file():
+            raise FileNotFoundError("missing tray icon: %s" % path)
+        image = Image.open(path).convert("RGBA")
+        image = image.resize((SIZE, SIZE), Image.LANCZOS)
+        pixels = [
+            (a << 24) | (r << 16) | (g << 8) | b
+            for r, g, b, a in image.get_flattened_data()
+        ]
+        emit_array(lines, symbol, pixels, "uint32_t")
+
     content = "\n".join(lines)
     if not OUTPUT.exists() or OUTPUT.read_text(encoding="ascii") != content:
         OUTPUT.write_text(content, encoding="ascii", newline="\n")
-    print("Generated %s from %s and %s"
-          % (OUTPUT, SOURCE_DIR, BROWSER_ICON_SOURCE))
+    print("Generated %s from workspace icon assets" % OUTPUT)
 
 
 if __name__ == "__main__":
