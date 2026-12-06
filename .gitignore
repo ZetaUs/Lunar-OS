@@ -5,6 +5,7 @@ iso/
 
 old/os.iso
 Chat.txt
+error.txt
 *.img
 *.elf
 *.bin

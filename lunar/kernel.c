@@ -2001,18 +2001,34 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 
 #define DESKTOP_BAR_HEIGHT       52
 #define DESKTOP_START_X          16
-#define DESKTOP_START_Y          8
 #define DESKTOP_START_W          112
 #define DESKTOP_START_H          36
 #define DESKTOP_BROWSER_X        140
 #define DESKTOP_BROWSER_W        44
 #define DESKTOP_MENU_X           16
-#define DESKTOP_MENU_Y           (DESKTOP_BAR_HEIGHT + 8)
 #define DESKTOP_MENU_W           276
 #define DESKTOP_MENU_ROW_H       44
 #define DESKTOP_MENU_PAD         10
 #define DESKTOP_PROGRAMS_W       220
 #define DESKTOP_PROGRAMS_H       72
+#define DESKTOP_MENU_HEIGHT      (DESKTOP_MENU_PAD * 2 + 3 * DESKTOP_MENU_ROW_H)
+
+static int desktop_bar_y(void)
+{
+    return g_height - DESKTOP_BAR_HEIGHT;
+}
+
+static int desktop_start_y(void)
+{
+    return desktop_bar_y() + 8;
+}
+
+static int desktop_menu_y(void)
+{
+    int y = desktop_bar_y() - DESKTOP_MENU_HEIGHT - 8;
+
+    return y < 8 ? 8 : y;
+}
 
 static int desktop_programs_x(void)
 {
@@ -2080,13 +2096,13 @@ static void draw_desktop_browser(void)
 
 static void draw_desktop_start_menu(void)
 {
-    int menu_height = DESKTOP_MENU_PAD * 2 + 3 * DESKTOP_MENU_ROW_H;
-    int row_y = DESKTOP_MENU_Y + DESKTOP_MENU_PAD;
+    int menu_y = desktop_menu_y();
+    int row_y = menu_y + DESKTOP_MENU_PAD;
 
-    fill_round_rect(DESKTOP_MENU_X, DESKTOP_MENU_Y,
-                    DESKTOP_MENU_W, menu_height, 12, RGB(247, 248, 251));
-    draw_round_rect(DESKTOP_MENU_X, DESKTOP_MENU_Y,
-                    DESKTOP_MENU_W, menu_height, 12, RGB(194, 200, 210));
+    fill_round_rect(DESKTOP_MENU_X, menu_y,
+                    DESKTOP_MENU_W, DESKTOP_MENU_HEIGHT, 12, RGB(247, 248, 251));
+    draw_round_rect(DESKTOP_MENU_X, menu_y,
+                    DESKTOP_MENU_W, DESKTOP_MENU_HEIGHT, 12, RGB(194, 200, 210));
 
     fill_round_rect(DESKTOP_MENU_X + 8, row_y + 2,
                     DESKTOP_MENU_W - 16, DESKTOP_MENU_ROW_H - 4, 7,
@@ -2109,7 +2125,7 @@ static void draw_desktop_start_menu(void)
 
     if (g_programs_menu_open) {
         int sub_x = desktop_programs_x();
-        int sub_y = DESKTOP_MENU_Y + DESKTOP_MENU_PAD;
+        int sub_y = menu_y + DESKTOP_MENU_PAD;
 
         fill_round_rect(sub_x, sub_y, DESKTOP_PROGRAMS_W,
                         DESKTOP_PROGRAMS_H, 10, RGB(247, 248, 251));
@@ -2122,6 +2138,9 @@ static void draw_desktop_start_menu(void)
 
 static void draw_desktop_screen(void)
 {
+    int bar_y = desktop_bar_y();
+    int button_y = bar_y + 8;
+
     draw_background();
     if (g_browser_open) {
         draw_desktop_browser();
@@ -2130,19 +2149,20 @@ static void draw_desktop_screen(void)
         draw_desktop_start_menu();
     }
 
-    fill_rect(0, 0, g_width, DESKTOP_BAR_HEIGHT, RGB(30, 34, 43));
-    fill_rect(0, DESKTOP_BAR_HEIGHT - 1, g_width, 1, RGB(67, 73, 84));
-    fill_round_rect(DESKTOP_START_X, DESKTOP_START_Y,
+    fill_rect(0, bar_y, g_width, DESKTOP_BAR_HEIGHT, RGB(30, 34, 43));
+    fill_rect(0, bar_y, g_width, 1, RGB(67, 73, 84));
+    fill_round_rect(DESKTOP_START_X, button_y,
                     DESKTOP_START_W, DESKTOP_START_H, 9,
                     g_start_menu_open ? RGB(75, 91, 119)
                                       : RGB(48, 54, 66));
-    draw_string("Lunar", DESKTOP_START_X + 18, DESKTOP_START_Y + 8,
+    draw_logo(DESKTOP_START_X + 22, button_y + DESKTOP_START_H / 2, 24);
+    draw_string("Lunar", DESKTOP_START_X + 42, button_y + 8,
                 RGB(246, 248, 252), 20);
-    fill_round_rect(DESKTOP_BROWSER_X, DESKTOP_START_Y,
+    fill_round_rect(DESKTOP_BROWSER_X, button_y,
                     DESKTOP_BROWSER_W, DESKTOP_START_H, 9,
                     g_browser_open ? RGB(75, 91, 119)
                                    : RGB(48, 54, 66));
-    draw_browser_app_icon(DESKTOP_BROWSER_X + 10, DESKTOP_START_Y + 6);
+    draw_browser_app_icon(DESKTOP_BROWSER_X + 10, button_y + 6);
 }
 
 static void desktop_redraw(void)
@@ -2173,16 +2193,16 @@ static void desktop_enter(void)
 
 static int desktop_control_at(int x, int y)
 {
-    if (inside(x, y, DESKTOP_START_X, DESKTOP_START_Y,
+    if (inside(x, y, DESKTOP_START_X, desktop_start_y(),
                DESKTOP_START_W, DESKTOP_START_H) ||
-        inside(x, y, DESKTOP_BROWSER_X, DESKTOP_START_Y,
+        inside(x, y, DESKTOP_BROWSER_X, desktop_start_y(),
                DESKTOP_BROWSER_W, DESKTOP_START_H)) {
         return 1;
     }
 
     if (g_start_menu_open) {
-        int row_y = DESKTOP_MENU_Y + DESKTOP_MENU_PAD;
-        int menu_height = DESKTOP_MENU_PAD * 2 + 3 * DESKTOP_MENU_ROW_H;
+        int menu_y = desktop_menu_y();
+        int row_y = menu_y + DESKTOP_MENU_PAD;
 
         if (inside(x, y, DESKTOP_MENU_X, row_y,
                    DESKTOP_MENU_W, DESKTOP_MENU_ROW_H) ||
@@ -2195,8 +2215,8 @@ static int desktop_control_at(int x, int y)
                    DESKTOP_PROGRAMS_W, DESKTOP_PROGRAMS_H)) {
             return 1;
         }
-        if (inside(x, y, DESKTOP_MENU_X, DESKTOP_MENU_Y,
-                   DESKTOP_MENU_W, menu_height)) {
+        if (inside(x, y, DESKTOP_MENU_X, menu_y,
+                   DESKTOP_MENU_W, DESKTOP_MENU_HEIGHT)) {
             return 1;
         }
     }
@@ -2214,7 +2234,8 @@ static int desktop_control_at(int x, int y)
 
 static void desktop_click(int x, int y)
 {
-    int row_y = DESKTOP_MENU_Y + DESKTOP_MENU_PAD;
+    int menu_y = desktop_menu_y();
+    int row_y = menu_y + DESKTOP_MENU_PAD;
 
     if (g_start_menu_open) {
         if (inside(x, y, DESKTOP_MENU_X, row_y,
@@ -2241,14 +2262,14 @@ static void desktop_click(int x, int y)
         }
     }
 
-    if (inside(x, y, DESKTOP_START_X, DESKTOP_START_Y,
+    if (inside(x, y, DESKTOP_START_X, desktop_start_y(),
                DESKTOP_START_W, DESKTOP_START_H)) {
         g_start_menu_open = !g_start_menu_open;
         g_programs_menu_open = 0;
         desktop_redraw();
         return;
     }
-    if (inside(x, y, DESKTOP_BROWSER_X, DESKTOP_START_Y,
+    if (inside(x, y, DESKTOP_BROWSER_X, desktop_start_y(),
                DESKTOP_BROWSER_W, DESKTOP_START_H)) {
         g_browser_open = !g_browser_open;
         g_start_menu_open = 0;
