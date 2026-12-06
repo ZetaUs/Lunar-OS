@@ -2,7 +2,8 @@
 #define NET_E1000_H
 
 /*
- * Polled DHCP-only driver for QEMU's Intel e1000 (8086:100E/100F).
+ * Polled DHCP-only driver for Intel e1000 adapters (8086:100E/100F),
+ * including QEMU and VMware's e1000 emulation.
  * Requires x86 port I/O, identity-mapped RAM and MMIO below 4 GiB.
  *
  * init() returns 1 when the adapter was initialized (DHCP may still be

@@ -11,3 +11,5 @@ error.txt
 *.elf
 *.bin
 *.o
+lunar/build/wallpaper_data.asm
+lunar/build/wallpaper.rgb565

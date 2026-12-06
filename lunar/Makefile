@@ -32,14 +32,20 @@ ISO      := $(BUILD)/lunar.iso
 BOOT_SRC := boot.asm
 KERN_SRC := kernel.c
 NET_SRC := net_e1000.c
+AUDIO_SRC := audio_hda.c
 LDS      := kernel.ld
 FONT_HEADER := hzk_font.h
 LOGIN_ICON_HEADER := login_icons.h
 NET_HEADER := net_e1000.h
+AUDIO_HEADER := audio_hda.h
+WALLPAPER_ASM := $(BUILD)/wallpaper_data.asm
+WALLPAPER_BIN := $(BUILD)/wallpaper.rgb565
 
 BOOT_OBJ := $(BUILD)/boot.o
 KERN_OBJ := $(BUILD)/kernel.o
 NET_OBJ := $(BUILD)/net_e1000.o
+AUDIO_OBJ := $(BUILD)/audio_hda.o
+WALLPAPER_OBJ := $(BUILD)/wallpaper.o
 
 # 与 build.py 中的 CFLAGS 保持一致：
 #   -ffreestanding        不依赖宿主 C 运行时
@@ -82,9 +88,11 @@ else
 
 all: check
 
-$(ELF): $(BOOT_OBJ) $(KERN_OBJ) $(NET_OBJ) $(LDS)
+$(ELF): $(BOOT_OBJ) $(KERN_OBJ) $(NET_OBJ) $(AUDIO_OBJ) \
+        $(WALLPAPER_OBJ) $(LDS)
 	@mkdir -p $(BUILD)
-	$(LD) $(LDFLAGS) -o $@ $(BOOT_OBJ) $(KERN_OBJ) $(NET_OBJ)
+	$(LD) $(LDFLAGS) -o $@ $(BOOT_OBJ) $(KERN_OBJ) $(NET_OBJ) \
+		$(AUDIO_OBJ) $(WALLPAPER_OBJ)
 
 $(BOOT_OBJ): $(BOOT_SRC)
 	@mkdir -p $(BUILD)
@@ -104,11 +112,25 @@ $(LOGIN_ICON_HEADER): ../image/shutdown.png ../image/restart.png \
                       tools/gen_login_icons.py
 	python3 tools/gen_login_icons.py
 
+$(WALLPAPER_ASM): ../image/Wallpaper/img0.png tools/gen_wallpaper.py
+	@mkdir -p $(BUILD)
+	python3 tools/gen_wallpaper.py
+
+$(WALLPAPER_BIN): $(WALLPAPER_ASM)
+	@test -f $@ || python3 tools/gen_wallpaper.py
+
+$(WALLPAPER_OBJ): $(WALLPAPER_ASM) $(WALLPAPER_BIN)
+	$(AS) -f elf64 $(WALLPAPER_ASM) -o $@
+
 $(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER) $(LOGIN_ICON_HEADER) $(NET_HEADER)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(NET_OBJ): $(NET_SRC) $(NET_HEADER)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(AUDIO_OBJ): $(AUDIO_SRC) $(AUDIO_HEADER)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 

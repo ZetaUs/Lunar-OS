@@ -25,6 +25,11 @@ typedef signed long long    int64_t;    /* 8 字节有符号（颜色渐变插�
 typedef unsigned long long  size_t;     /* 8 字节，用于长度/偏移 */
 
 #include "net_e1000.h"
+#include "audio_hda.h"
+
+extern const uint32_t g_wallpaper_width;
+extern const uint32_t g_wallpaper_height;
+extern const uint16_t g_wallpaper_rgb565[];
 
 /* -----------------------------------------------------------------------------
  * 2. 端口 I/O 与串口调试输出
@@ -223,6 +228,10 @@ static int g_network_link_up;
 static int g_network_lease;
 static char g_network_ip_text[16] = "0.0.0.0";
 static int g_volume_percent = 50;
+static int g_audio_device_ready;
+static int g_audio_beep_active;
+static uint32_t g_audio_beep_remaining;
+static uint16_t g_audio_beep_prev;
 static int g_ime_chinese = 1;
 static int g_browser_address_focus;
 static int g_browser_address_pristine = 1;
@@ -237,6 +246,35 @@ static uint16_t g_desktop_clock_prev;
 static uint32_t g_desktop_clock_acc;
 static int g_show_desktop_active;
 static int g_browser_was_minimized;
+
+static void system_beep(void)
+{
+    if (audio_hda_beep_start(0x40U)) {
+        g_audio_beep_active = 1;
+        g_audio_beep_remaining = PIT_HZ / 30U;
+        g_audio_beep_prev = pit_read();
+    }
+}
+
+static void audio_beep_tick(void)
+{
+    uint16_t now;
+    uint32_t elapsed;
+
+    if (!g_audio_beep_active) {
+        return;
+    }
+    now = pit_read();
+    elapsed = (uint32_t)(uint16_t)(g_audio_beep_prev - now);
+    g_audio_beep_prev = now;
+    if (elapsed >= g_audio_beep_remaining) {
+        g_audio_beep_active = 0;
+        g_audio_beep_remaining = 0;
+        audio_hda_beep_stop();
+    } else {
+        g_audio_beep_remaining -= elapsed;
+    }
+}
 
 /* -----------------------------------------------------------------------------
  * 5. 颜色工具
@@ -1012,6 +1050,68 @@ static void draw_background(void)
 
     for (y = 0; y < g_height; y++) {
         fill_rect(0, y, g_width, 1, background_color_at(y));
+    }
+}
+
+static void draw_wallpaper_background(void)
+{
+    uint32_t source_width = g_wallpaper_width;
+    uint32_t source_height = g_wallpaper_height;
+    uint32_t crop_x = 0;
+    uint32_t crop_y = 0;
+    uint32_t crop_width = source_width;
+    uint32_t crop_height = source_height;
+    uint32_t x_step;
+    uint32_t y_step;
+    uint32_t y_fixed = 0;
+    int y;
+
+    if (g_width <= 0 || g_height <= 0 ||
+        source_width == 0 || source_height == 0) {
+        return;
+    }
+
+    if ((uint64_t)g_width * source_height >
+        (uint64_t)g_height * source_width) {
+        crop_height = (uint32_t)((uint64_t)source_width * g_height /
+                                 (uint32_t)g_width);
+        if (crop_height == 0) {
+            crop_height = 1;
+        }
+        crop_y = (source_height - crop_height) / 2;
+    } else {
+        crop_width = (uint32_t)((uint64_t)source_height * g_width /
+                                (uint32_t)g_height);
+        if (crop_width == 0) {
+            crop_width = 1;
+        }
+        crop_x = (source_width - crop_width) / 2;
+    }
+
+    x_step = (uint32_t)(((uint64_t)crop_width << 16) / (uint32_t)g_width);
+    y_step = (uint32_t)(((uint64_t)crop_height << 16) / (uint32_t)g_height);
+    for (y = 0; y < g_height; ++y) {
+        uint32_t source_y = crop_y + (y_fixed >> 16);
+        uint32_t x_fixed = 0;
+        uint32_t *destination =
+            g_fb + (size_t)y * (size_t)g_pitch;
+        uint32_t source_row = source_y * source_width;
+        int x;
+
+        for (x = 0; x < g_width; ++x) {
+            uint32_t source_x = crop_x + (x_fixed >> 16);
+            uint16_t pixel = g_wallpaper_rgb565[source_row + source_x];
+            uint32_t red = (pixel >> 11) & 0x1F;
+            uint32_t green = (pixel >> 5) & 0x3F;
+            uint32_t blue = pixel & 0x1F;
+
+            red = (red << 3) | (red >> 2);
+            green = (green << 2) | (green >> 4);
+            blue = (blue << 3) | (blue >> 2);
+            destination[x] = RGB(red, green, blue);
+            x_fixed += x_step;
+        }
+        y_fixed += y_step;
     }
 }
 
@@ -2495,6 +2595,7 @@ static void browser_address_input(char c)
         if (count > 0 && c <= '0' + count) {
             g_ime_candidate_index = c - '1';
             browser_address_commit();
+            system_beep();
             return;
         }
     }
@@ -2507,11 +2608,13 @@ static void browser_address_input(char c)
             g_ime_pinyin[g_ime_pinyin_len] = 0;
             g_ime_candidate_index = 0;
             browser_address_refresh();
+            system_beep();
         }
         return;
     }
     if (c == ' ' && g_ime_pinyin_len > 0) {
         browser_address_commit();
+        system_beep();
         return;
     }
     if (g_ime_pinyin_len > 0) {
@@ -2521,6 +2624,7 @@ static void browser_address_input(char c)
         g_browser_address[g_browser_address_len++] = c;
         g_browser_address[g_browser_address_len] = 0;
         browser_address_refresh();
+        system_beep();
     }
 }
 
@@ -2534,6 +2638,7 @@ static void browser_address_backspace(void)
         g_browser_address[0] = 0;
         g_browser_address_pristine = 0;
         browser_address_refresh();
+        system_beep();
         return;
     }
     if (g_ime_pinyin_len > 0) {
@@ -2548,6 +2653,7 @@ static void browser_address_backspace(void)
         g_browser_address[g_browser_address_len] = 0;
     }
     browser_address_refresh();
+    system_beep();
 }
 
 static void draw_desktop_tray(void)
@@ -2794,7 +2900,7 @@ static void draw_desktop_screen(void)
     int expand_x = desktop_expand_x();
     int show_x = desktop_show_x();
 
-    draw_background();
+    draw_wallpaper_background();
     if (g_browser_open && !g_browser_minimized) {
         draw_desktop_browser();
     }
@@ -3191,7 +3297,9 @@ static void desktop_click(int x, int y)
                 if (value < 0) value = 0;
                 if (value > 100) value = 100;
                 g_volume_percent = value;
+                audio_hda_set_volume((unsigned int)value);
                 desktop_redraw();
+                system_beep();
             }
             return;
         }
@@ -4095,6 +4203,7 @@ static void keyboard_window_open(void)
             desktop_redraw();
         } else {
             password_box_render();
+            system_beep();
         }
         return;
     }
@@ -4132,6 +4241,7 @@ static void keyboard_window_open(void)
         desktop_redraw();
     } else {
         password_box_render();
+        system_beep();
     }
 }
 
@@ -4718,6 +4828,7 @@ static void input_char(char c)
     }
 
     password_box_render();
+    system_beep();
 }
 
 /* 10.10.6 退格：删掉最后一个字符
@@ -4738,6 +4849,7 @@ static void input_backspace(void)
     }
 
     password_box_render();
+    system_beep();
 }
 
 /* 10.10.7 提交登录
@@ -5720,6 +5832,11 @@ void kmain(uint32_t mb_info_addr)
 
     serial_init();
     serial_puts("[lunar] entered 64-bit long mode\r\n");
+    g_audio_device_ready = audio_hda_init();
+    audio_hda_set_volume((unsigned int)g_volume_percent);
+    serial_puts(g_audio_device_ready
+        ? "[lunar] HDA beep generator ready\r\n"
+        : "[lunar] HDA beep generator unavailable\r\n");
     g_network_device_ready = net_e1000_init();
     serial_puts(g_network_device_ready
         ? "[lunar] e1000 adapter initialized; DHCP pending\r\n"
@@ -5832,6 +5949,7 @@ void kmain(uint32_t mb_info_addr)
     for (;;) {
         mouse_poll();
         desktop_network_poll();
+        audio_beep_tick();
         input_blink_tick();
         desktop_clock_poll();
     }

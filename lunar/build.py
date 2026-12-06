@@ -39,13 +39,18 @@ BUILD_DIR = os.path.join(ROOT, "build")
 BOOT_ASM = os.path.join(ROOT, "boot.asm")
 KERNEL_C = os.path.join(ROOT, "kernel.c")
 NETWORK_C = os.path.join(ROOT, "net_e1000.c")
+AUDIO_C = os.path.join(ROOT, "audio_hda.c")
 LINKER_SCRIPT = os.path.join(ROOT, "kernel.ld")
 FONT_GENERATOR = os.path.join(ROOT, "tools", "gen_hzk_font.py")
 LOGIN_ICON_GENERATOR = os.path.join(ROOT, "tools", "gen_login_icons.py")
+WALLPAPER_GENERATOR = os.path.join(ROOT, "tools", "gen_wallpaper.py")
 
 BOOT_OBJ = os.path.join(BUILD_DIR, "boot.o")
 KERNEL_OBJ = os.path.join(BUILD_DIR, "kernel.o")
 NETWORK_OBJ = os.path.join(BUILD_DIR, "net_e1000.o")
+AUDIO_OBJ = os.path.join(BUILD_DIR, "audio_hda.o")
+WALLPAPER_ASM = os.path.join(BUILD_DIR, "wallpaper_data.asm")
+WALLPAPER_OBJ = os.path.join(BUILD_DIR, "wallpaper.o")
 PE_IMAGE = os.path.join(BUILD_DIR, "lunar.pe")
 FLAT_BIN = os.path.join(BUILD_DIR, "lunar.bin")
 OUT_ELF = os.path.join(BUILD_DIR, "lunar.elf")
@@ -58,7 +63,7 @@ SHDR_OFFSET = 0x800           # 最小节头表的位置（落在文件头与载
 
 # Windows 平台工具链位置（可用环境变量覆盖）
 WIN_TOOLCHAIN = os.environ.get(
-    "LUNAR_WIN_TOOLCHAIN", r"D:\NewX\OS\PyOS\Try\Program\MinGW64\bin")
+    "LUNAR_WIN_TOOLCHAIN", r"D:\NewX\OS\Try 4\Program\MinGW64\bin")
 WIN_NASM = os.environ.get("LUNAR_WIN_NASM", r"D:\NewX\OS\Program\NASM\nasm.exe")
 
 # -----------------------------------------------------------------------------
@@ -309,13 +314,16 @@ def wrap_elf64(flat_path, out_path, entry, mem_end):
 def build_linux():
     run([sys.executable, FONT_GENERATOR])
     run([sys.executable, LOGIN_ICON_GENERATOR])
+    run([sys.executable, WALLPAPER_GENERATOR])
     nasm = which("nasm")
     gcc = which("gcc")
     ld = which("ld")
 
     run([nasm, "-f", "elf64", BOOT_ASM, "-o", BOOT_OBJ])
+    run([nasm, "-f", "elf64", WALLPAPER_ASM, "-o", WALLPAPER_OBJ])
     run([gcc] + CFLAGS + [KERNEL_C, "-o", KERNEL_OBJ])
     run([gcc] + CFLAGS + [NETWORK_C, "-o", NETWORK_OBJ])
+    run([gcc] + CFLAGS + [AUDIO_C, "-o", AUDIO_OBJ])
 
     # -z max-page-size=0x1000 必须显式指定：
     #   Ubuntu 的 ld 默认 max-page-size 为 2MB，会把第一个 PT_LOAD 的文件偏移
@@ -323,7 +331,7 @@ def build_linux():
     #   32768 字节的限制，导致 GRUB 报 "no multiboot header found"。
     run([ld, "-m", "elf_x86_64", "-z", "max-page-size=0x1000",
          "-T", LINKER_SCRIPT, "-o", OUT_ELF,
-         BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ])
+         BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ, WALLPAPER_OBJ])
 
     data = open(OUT_ELF, "rb").read()
     log("原生 ELF64 生成完成: %s" % OUT_ELF)
@@ -359,6 +367,7 @@ def build_linux():
 def build_windows():
     run([sys.executable, FONT_GENERATOR])
     run([sys.executable, LOGIN_ICON_GENERATOR])
+    run([sys.executable, WALLPAPER_GENERATOR])
     # GCC 通过 PATH 查找 cc1.exe 等内部组件，必须把工具链 bin 目录加入 PATH；
     # 提前加入也能让 which() 直接命中工具链内的 gcc/ld/objcopy
     env = dict(os.environ)
@@ -373,13 +382,15 @@ def build_windows():
                     os.path.join(WIN_TOOLCHAIN, "objcopy.exe"))
 
     run([nasm, "-f", "elf64", BOOT_ASM, "-o", BOOT_OBJ])
+    run([nasm, "-f", "elf64", WALLPAPER_ASM, "-o", WALLPAPER_OBJ])
     run([gcc] + CFLAGS + [KERNEL_C, "-o", KERNEL_OBJ], env=env)
     run([gcc] + CFLAGS + [NETWORK_C, "-o", NETWORK_OBJ], env=env)
+    run([gcc] + CFLAGS + [AUDIO_C, "-o", AUDIO_OBJ], env=env)
 
     # ld 只能产出 PE；--image-base 0x0 让段地址直接等于 kernel.ld 里的绝对地址
     run([ld, "-m", "i386pep", "--image-base", "0x0", "-T", LINKER_SCRIPT,
          "-e", "_start", "-o", PE_IMAGE,
-         BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ])
+         BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ, WALLPAPER_OBJ])
 
     # 取扁平镜像：各段按虚拟地址顺序拼接，.bss 无文件内容（由 ELF 的 p_memsz 兜底）
     run([objcopy, "-O", "binary", PE_IMAGE, FLAT_BIN])
@@ -403,7 +414,9 @@ def build_windows():
 # 6. 入口
 # -----------------------------------------------------------------------------
 def clean():
-    for path in (BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ,
+    for path in (BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ, WALLPAPER_OBJ,
+                 WALLPAPER_ASM,
+                 os.path.join(BUILD_DIR, "wallpaper.rgb565"),
                  PE_IMAGE, FLAT_BIN, OUT_ELF):
         if os.path.exists(path):
             os.remove(path)
