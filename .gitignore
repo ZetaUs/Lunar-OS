@@ -4,6 +4,7 @@ Program/
 iso/
 
 old/os.iso
+Chat.txt
 *.img
 *.elf
 *.bin

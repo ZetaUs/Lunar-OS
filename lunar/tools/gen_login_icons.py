@@ -10,7 +10,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT.parent / "image"
 OUTPUT = ROOT / "login_icons.h"
-SOURCES = ROOT / "Programs" / "Browser" / "icon.png"
+BROWSER_ICON_SOURCE = ROOT / "Programs" / "Browser" / "icon.png"
 SIZE = 24
 ICONS = (
     ("g_shutdown_icon_alpha", "shutdown.png"),
@@ -43,9 +43,9 @@ def generate():
         alpha = list(image.getchannel("A").get_flattened_data())
         emit_array(lines, symbol, alpha)
 
-    if not SOURCES.is_file():
-        raise FileNotFoundError("missing browser icon: %s" % SOURCES)
-    browser = Image.open(SOURCES).convert("RGBA")
+    if not BROWSER_ICON_SOURCE.is_file():
+        raise FileNotFoundError("missing browser icon: %s" % BROWSER_ICON_SOURCE)
+    browser = Image.open(BROWSER_ICON_SOURCE).convert("RGBA")
     browser = browser.resize((SIZE, SIZE), Image.LANCZOS)
     rgba = [
         (a << 24) | (r << 16) | (g << 8) | b
@@ -57,7 +57,8 @@ def generate():
     content = "\n".join(lines)
     if not OUTPUT.exists() or OUTPUT.read_text(encoding="ascii") != content:
         OUTPUT.write_text(content, encoding="ascii", newline="\n")
-    print("Generated %s from %s" % (OUTPUT, SOURCE_DIR))
+    print("Generated %s from %s and %s"
+          % (OUTPUT, SOURCE_DIR, BROWSER_ICON_SOURCE))
 
 
 if __name__ == "__main__":
