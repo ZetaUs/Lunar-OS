@@ -2489,7 +2489,7 @@ static void browser_address_backspace(void)
         }
         g_browser_address[g_browser_address_len] = 0;
     }
-    browser_address_render();
+    browser_address_refresh();
 }
 
 static void draw_desktop_tray(void)
@@ -3002,6 +3002,7 @@ static void desktop_click(int x, int y)
             return;
         }
         g_network_popup_open = 0;
+        desktop_redraw();
     }
     if (g_volume_popup_open) {
         if (inside(x, y, volume_popup_x(), volume_popup_y(),
@@ -3020,6 +3021,7 @@ static void desktop_click(int x, int y)
             return;
         }
         g_volume_popup_open = 0;
+        desktop_redraw();
     }
 
     if (g_start_menu_open) {
@@ -3089,6 +3091,13 @@ static void desktop_click(int x, int y)
         } else if (tray_button == 2) {
             g_network_popup_open = 0;
             g_volume_popup_open = 0;
+            if (!g_browser_open || g_browser_minimized) {
+                g_browser_open = 1;
+                g_browser_minimized = 0;
+                g_browser_maximized = 0;
+                g_show_desktop_active = 0;
+            }
+            g_browser_address_focus = 1;
             keyboard_window_toggle();
             return;
         } else {
@@ -3155,7 +3164,7 @@ static void desktop_click(int x, int y)
                 y >= address_y + 39 && y < address_y + 73) {
                 browser_address_commit();
             } else {
-                browser_address_render();
+                browser_address_refresh();
             }
             return;
         }
@@ -3181,6 +3190,7 @@ static void desktop_click(int x, int y)
         }
         if (inside(x, y, x0, y0, w, h)) {
             g_browser_address_focus = 0;
+            browser_address_refresh();
             return;
         }
     }
@@ -4032,6 +4042,9 @@ static void keyboard_window_virtual_key_press(int index)
 static int cursor_pick_id(int x, int y)
 {
     if (g_desktop_active) {
+        if (browser_address_hit(x, y)) {
+            return CURSOR_IBEAM;
+        }
         return desktop_control_at(x, y) ? CURSOR_HAND : CURSOR_ARROW;
     }
 
@@ -5051,7 +5064,7 @@ static void desktop_keyboard_handle(uint8_t code)
                     g_ime_candidate_index =
                         (g_ime_candidate_index + 1) % count;
                 }
-                browser_address_render();
+                browser_address_refresh();
             }
         } else if (code == 0x1C) {
             browser_address_commit();
@@ -5395,7 +5408,7 @@ static void input_blink_tick(void)
         if (g_blink_acc >= BLINK_TICKS) {
             g_blink_acc -= BLINK_TICKS;
             g_caret_on = !g_caret_on;
-            desktop_redraw();
+            browser_address_refresh();
         }
         return;
     }

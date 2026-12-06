@@ -84,7 +84,6 @@ static net_e1000_u8 net_e1000_offer_subnet[4];
 static net_e1000_u8 net_e1000_offer_router[4];
 static net_e1000_u8 net_e1000_offer_dns[4];
 static net_e1000_u32 net_e1000_offer_server;
-static net_e1000_u32 net_e1000_poll_ticks;
 static net_e1000_u32 net_e1000_retry_ticks;
 static net_e1000_u32 net_e1000_retry_interval;
 static net_e1000_u32 net_e1000_rx_index;
@@ -514,7 +513,15 @@ static int net_e1000_send_dhcp(net_e1000_u8 message_type)
 
 static void net_e1000_restart_discovery(void)
 {
+    net_e1000_u32 i;
     net_e1000_lease = 0;
+    for (i = 0; i < 4U; ++i) {
+        net_e1000_offer_ip[i] = 0;
+        net_e1000_offer_subnet[i] = 0;
+        net_e1000_offer_router[i] = 0;
+        net_e1000_offer_dns[i] = 0;
+    }
+    net_e1000_offer_server = 0;
     net_e1000_dhcp_state = NET_E1000_DHCP_DISCOVER;
     net_e1000_retry_ticks = 0;
     net_e1000_retry_interval = NET_E1000_DHCP_RETRY;
@@ -537,8 +544,7 @@ static int net_e1000_ip_is_valid(const net_e1000_u8 ip[4])
             ip[2] != 255U || ip[3] != 255U);
 }
 
-static void net_e1000_process_dhcp(const net_e1000_u8 *ip,
-                                    const net_e1000_u8 *udp,
+static void net_e1000_process_dhcp(const net_e1000_u8 *udp,
                                     net_e1000_u32 udp_length)
 {
     const net_e1000_u8 *dhcp;
@@ -547,6 +553,7 @@ static void net_e1000_process_dhcp(const net_e1000_u8 *ip,
     net_e1000_u32 offset;
     net_e1000_u32 server = 0;
     net_e1000_u8 message_type = 0;
+    int has_end = 0;
     net_e1000_u8 offered_subnet[4] = {0, 0, 0, 0};
     net_e1000_u8 offered_router[4] = {0, 0, 0, 0};
     net_e1000_u8 offered_dns[4] = {0, 0, 0, 0};
@@ -577,8 +584,10 @@ static void net_e1000_process_dhcp(const net_e1000_u8 *ip,
         const net_e1000_u8 *value;
         if (code == 0U)
             continue;
-        if (code == 255U)
+        if (code == 255U) {
+            has_end = 1;
             break;
+        }
         if (offset >= dhcp_length - 240U)
             return;
         length = options[offset++];
@@ -602,9 +611,12 @@ static void net_e1000_process_dhcp(const net_e1000_u8 *ip,
         }
         offset += length;
     }
+    if (!has_end)
+        return;
 
     if (message_type == NET_E1000_DHCP_NAK) {
-        if (net_e1000_dhcp_state == NET_E1000_DHCP_REQUEST)
+        if (net_e1000_dhcp_state == NET_E1000_DHCP_REQUEST &&
+            has_server && server == net_e1000_offer_server)
             net_e1000_restart_discovery();
         return;
     }
@@ -629,7 +641,7 @@ static void net_e1000_process_dhcp(const net_e1000_u8 *ip,
 
     if (message_type == NET_E1000_DHCP_ACK &&
         net_e1000_dhcp_state == NET_E1000_DHCP_REQUEST &&
-        (!has_server || server == net_e1000_offer_server)) {
+        has_server && server == net_e1000_offer_server) {
         const net_e1000_u8 *address = net_e1000_ip_is_valid(dhcp + 16)
             ? dhcp + 16 : net_e1000_offer_ip;
         if (!net_e1000_ip_is_valid(address))
@@ -653,7 +665,6 @@ static void net_e1000_process_dhcp(const net_e1000_u8 *ip,
         net_e1000_dhcp_state = NET_E1000_DHCP_ACK;
         net_e1000_retry_ticks = 0;
     }
-    (void)ip;
 }
 
 static void net_e1000_process_frame(const net_e1000_u8 *frame,
@@ -693,7 +704,7 @@ static void net_e1000_process_frame(const net_e1000_u8 *frame,
     if (net_e1000_get_be16(udp + 6) != 0U &&
         !net_e1000_udp_checksum_valid(ip, udp, udp_length))
         return;
-    net_e1000_process_dhcp(ip, udp, udp_length);
+    net_e1000_process_dhcp(udp, udp_length);
 }
 
 int net_e1000_init(void)
@@ -736,7 +747,6 @@ int net_e1000_init(void)
                         (1U << 1) | (1U << 15) | (1U << 26));
     net_e1000_initialized = 1;
     net_e1000_dhcp_state = NET_E1000_DHCP_DISCOVER;
-    net_e1000_poll_ticks = 0;
     net_e1000_retry_ticks = 0;
     net_e1000_retry_interval = NET_E1000_DHCP_RETRY;
     net_e1000_send_dhcp(NET_E1000_DHCP_DISCOVER);
@@ -775,7 +785,6 @@ void net_e1000_poll(void)
         ++handled;
     }
 
-    ++net_e1000_poll_ticks;
     if (!net_e1000_lease && net_e1000_dhcp_state != NET_E1000_DHCP_ACK) {
         ++net_e1000_retry_ticks;
         if (net_e1000_retry_ticks >= net_e1000_retry_interval) {
