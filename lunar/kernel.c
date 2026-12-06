@@ -2004,12 +2004,13 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 }
 
 #define DESKTOP_BAR_HEIGHT       52
+#define DESKTOP_BAR_RADIUS       18
 #define DESKTOP_START_X          16
 #define DESKTOP_START_W          44
 #define DESKTOP_START_H          36
 #define DESKTOP_BROWSER_X        68
 #define DESKTOP_BROWSER_W        44
-#define DESKTOP_SHOW_W           136
+#define DESKTOP_SHOW_W           24
 #define DESKTOP_MENU_X           16
 #define DESKTOP_MENU_W           276
 #define DESKTOP_MENU_ROW_H       44
@@ -2039,7 +2040,7 @@ static int desktop_start_y(void)
 
 static int desktop_show_x(void)
 {
-    return g_width - DESKTOP_SHOW_W - 12;
+    return g_width - DESKTOP_SHOW_W - 4;
 }
 
 static int desktop_menu_y(void)
@@ -2215,8 +2216,12 @@ static void draw_desktop_screen(void)
         draw_desktop_start_menu();
     }
 
-    fill_rect(0, bar_y, g_width, DESKTOP_BAR_HEIGHT, RGB(30, 34, 43));
-    fill_rect(0, bar_y, g_width, 1, RGB(67, 73, 84));
+    fill_round_rect(0, bar_y, g_width,
+                    DESKTOP_BAR_HEIGHT + DESKTOP_BAR_RADIUS,
+                    DESKTOP_BAR_RADIUS, RGB(0, 88, 106));
+    draw_round_rect_thick(0, bar_y, g_width,
+                          DESKTOP_BAR_HEIGHT + DESKTOP_BAR_RADIUS,
+                          DESKTOP_BAR_RADIUS, 2, RGB(246, 248, 252));
     fill_round_rect(DESKTOP_START_X, button_y,
                     DESKTOP_START_W, DESKTOP_START_H, 9,
                     g_start_menu_open ? RGB(75, 91, 119)
@@ -2227,15 +2232,8 @@ static void draw_desktop_screen(void)
                     g_browser_open ? RGB(75, 91, 119)
                                    : RGB(48, 54, 66));
     draw_browser_app_icon(DESKTOP_BROWSER_X + 10, button_y + 6);
-    fill_round_rect(show_x, button_y, DESKTOP_SHOW_W, DESKTOP_START_H, 9,
-                    g_show_desktop_active ? RGB(75, 91, 119)
-                                          : RGB(48, 54, 66));
-    draw_string("显示桌面", show_x + 10, button_y + 9,
-                RGB(246, 248, 252), 18);
-    fill_rect(show_x + DESKTOP_SHOW_W - 26, button_y + 11, 2, 14,
-              RGB(246, 248, 252));
-    fill_rect(show_x + DESKTOP_SHOW_W - 17, button_y + 11, 2, 14,
-              RGB(246, 248, 252));
+    fill_rect(show_x + DESKTOP_SHOW_W / 2 - 1, button_y + 2, 2,
+              DESKTOP_START_H - 4, RGB(246, 248, 252));
 }
 
 static void desktop_redraw(void)
