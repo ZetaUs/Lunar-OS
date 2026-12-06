@@ -213,6 +213,8 @@ static int g_programs_menu_open;
 static int g_browser_open;
 static int g_browser_minimized;
 static int g_browser_maximized;
+static int g_show_desktop_active;
+static int g_browser_was_minimized;
 
 /* -----------------------------------------------------------------------------
  * 5. 颜色工具
@@ -2007,6 +2009,7 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 #define DESKTOP_START_H          36
 #define DESKTOP_BROWSER_X        68
 #define DESKTOP_BROWSER_W        44
+#define DESKTOP_SHOW_W           136
 #define DESKTOP_MENU_X           16
 #define DESKTOP_MENU_W           276
 #define DESKTOP_MENU_ROW_H       44
@@ -2032,6 +2035,11 @@ static int desktop_bar_y(void)
 static int desktop_start_y(void)
 {
     return desktop_bar_y() + 8;
+}
+
+static int desktop_show_x(void)
+{
+    return g_width - DESKTOP_SHOW_W - 12;
 }
 
 static int desktop_menu_y(void)
@@ -2128,7 +2136,7 @@ static void draw_desktop_browser(void)
 
     controls_y = y + 7;
     control_x = x + w - 102;
-    fill_rect(control_x + 9, controls_y + 19, 12, 2, control_color);
+    fill_rect(control_x + 8, controls_y + 13, 14, 2, control_color);
 
     control_x += 32;
     draw_round_rect(control_x + 9, controls_y + 8, 12, 12, 2, control_color);
@@ -2197,6 +2205,7 @@ static void draw_desktop_screen(void)
 {
     int bar_y = desktop_bar_y();
     int button_y = bar_y + 8;
+    int show_x = desktop_show_x();
 
     draw_background();
     if (g_browser_open && !g_browser_minimized) {
@@ -2218,6 +2227,15 @@ static void draw_desktop_screen(void)
                     g_browser_open ? RGB(75, 91, 119)
                                    : RGB(48, 54, 66));
     draw_browser_app_icon(DESKTOP_BROWSER_X + 10, button_y + 6);
+    fill_round_rect(show_x, button_y, DESKTOP_SHOW_W, DESKTOP_START_H, 9,
+                    g_show_desktop_active ? RGB(75, 91, 119)
+                                          : RGB(48, 54, 66));
+    draw_string("显示桌面", show_x + 10, button_y + 9,
+                RGB(246, 248, 252), 18);
+    fill_rect(show_x + DESKTOP_SHOW_W - 26, button_y + 11, 2, 14,
+              RGB(246, 248, 252));
+    fill_rect(show_x + DESKTOP_SHOW_W - 17, button_y + 11, 2, 14,
+              RGB(246, 248, 252));
 }
 
 static void desktop_redraw(void)
@@ -2242,6 +2260,8 @@ static void desktop_enter(void)
     g_browser_open = 0;
     g_browser_minimized = 0;
     g_browser_maximized = 0;
+    g_show_desktop_active = 0;
+    g_browser_was_minimized = 0;
     g_desktop_active = 1;
     draw_desktop_screen();
     cursor_resume();
@@ -2253,7 +2273,9 @@ static int desktop_control_at(int x, int y)
     if (inside(x, y, DESKTOP_START_X, desktop_start_y(),
                DESKTOP_START_W, DESKTOP_START_H) ||
         inside(x, y, DESKTOP_BROWSER_X, desktop_start_y(),
-               DESKTOP_BROWSER_W, DESKTOP_START_H)) {
+               DESKTOP_BROWSER_W, DESKTOP_START_H) ||
+        inside(x, y, desktop_show_x(), desktop_start_y(),
+               DESKTOP_SHOW_W, DESKTOP_START_H)) {
         return 1;
     }
 
@@ -2330,6 +2352,28 @@ static void desktop_click(int x, int y)
             g_browser_maximized = 0;
         }
         g_browser_minimized = 0;
+        g_show_desktop_active = 0;
+        g_browser_was_minimized = 0;
+        g_start_menu_open = 0;
+        g_programs_menu_open = 0;
+        desktop_redraw();
+        return;
+    }
+    if (inside(x, y, desktop_show_x(), desktop_start_y(),
+               DESKTOP_SHOW_W, DESKTOP_START_H)) {
+        if (g_show_desktop_active) {
+            g_show_desktop_active = 0;
+            if (g_browser_open) {
+                g_browser_minimized = g_browser_was_minimized;
+            }
+        } else {
+            g_browser_was_minimized =
+                g_browser_open && g_browser_minimized;
+            if (g_browser_open) {
+                g_browser_minimized = 1;
+            }
+            g_show_desktop_active = 1;
+        }
         g_start_menu_open = 0;
         g_programs_menu_open = 0;
         desktop_redraw();
@@ -2342,6 +2386,7 @@ static void desktop_click(int x, int y)
         browser_window_bounds(&x0, &y0, &w, &h);
         if (control == BROWSER_CONTROL_MINIMIZE) {
             g_browser_minimized = 1;
+            g_show_desktop_active = 0;
             desktop_redraw();
             return;
         }
@@ -2354,6 +2399,8 @@ static void desktop_click(int x, int y)
             g_browser_open = 0;
             g_browser_minimized = 0;
             g_browser_maximized = 0;
+            g_show_desktop_active = 0;
+            g_browser_was_minimized = 0;
             desktop_redraw();
             return;
         }
