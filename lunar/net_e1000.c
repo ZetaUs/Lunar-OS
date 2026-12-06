@@ -397,7 +397,7 @@ static int net_e1000_udp_checksum_valid(const net_e1000_u8 *ip,
 static int net_e1000_send_frame(net_e1000_u32 frame_length)
 {
     net_e1000_u32 i;
-    struct net_e1000_tx_desc *descriptor;
+    volatile struct net_e1000_tx_desc *descriptor;
     if (frame_length > NET_E1000_BUFFER_SIZE ||
         frame_length > NET_E1000_FRAME_MAX)
         return 0;
@@ -760,12 +760,13 @@ void net_e1000_poll(void)
         return;
 
     while (handled < NET_E1000_RING_COUNT) {
-        struct net_e1000_rx_desc *descriptor =
+        volatile struct net_e1000_rx_desc *descriptor =
             &net_e1000_rx_ring[net_e1000_rx_index];
         net_e1000_u32 length;
         if ((descriptor->status & 1U) == 0U)
             break;
 
+        __asm__ __volatile__("" : : : "memory");
         length = descriptor->length;
         if ((descriptor->status & 2U) != 0U &&
             descriptor->errors == 0U &&
@@ -806,7 +807,7 @@ int net_e1000_has_lease(void)
     return net_e1000_lease;
 }
 
-void net_e1000_get_ipv4(uint8_t out[4])
+void net_e1000_get_ipv4(unsigned char out[4])
 {
     net_e1000_u32 i;
     if (!out)

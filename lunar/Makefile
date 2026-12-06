@@ -5,7 +5,7 @@
 #   make            构建 build/lunar.elf（并校验 Multiboot2 头）
 #   make check      只校验 Multiboot2 头的位置与校验和
 #   make iso        生成可被 GRUB 引导的 build/lunar.iso
-#   make run        用 QEMU 启动 ISO
+#   make run        用 QEMU 启动 ISO，并以 e1000 + user-mode NAT 提供网络
 #   make clean      清理 build 目录
 #
 # 两条工具链路线：
@@ -31,12 +31,15 @@ ISO      := $(BUILD)/lunar.iso
 
 BOOT_SRC := boot.asm
 KERN_SRC := kernel.c
+NET_SRC := net_e1000.c
 LDS      := kernel.ld
 FONT_HEADER := hzk_font.h
 LOGIN_ICON_HEADER := login_icons.h
+NET_HEADER := net_e1000.h
 
 BOOT_OBJ := $(BUILD)/boot.o
 KERN_OBJ := $(BUILD)/kernel.o
+NET_OBJ := $(BUILD)/net_e1000.o
 
 # 与 build.py 中的 CFLAGS 保持一致：
 #   -ffreestanding        不依赖宿主 C 运行时
@@ -79,9 +82,9 @@ else
 
 all: check
 
-$(ELF): $(BOOT_OBJ) $(KERN_OBJ) $(LDS)
+$(ELF): $(BOOT_OBJ) $(KERN_OBJ) $(NET_OBJ) $(LDS)
 	@mkdir -p $(BUILD)
-	$(LD) $(LDFLAGS) -o $@ $(BOOT_OBJ) $(KERN_OBJ)
+	$(LD) $(LDFLAGS) -o $@ $(BOOT_OBJ) $(KERN_OBJ) $(NET_OBJ)
 
 $(BOOT_OBJ): $(BOOT_SRC)
 	@mkdir -p $(BUILD)
@@ -101,7 +104,11 @@ $(LOGIN_ICON_HEADER): ../image/shutdown.png ../image/restart.png \
                       tools/gen_login_icons.py
 	python3 tools/gen_login_icons.py
 
-$(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER) $(LOGIN_ICON_HEADER)
+$(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER) $(LOGIN_ICON_HEADER) $(NET_HEADER)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(NET_OBJ): $(NET_SRC) $(NET_HEADER)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -149,7 +156,8 @@ iso: $(ELF)
 	$(GRUB_MK) -o $(ISO) $(BUILD)/iso
 
 run: iso
-	$(QEMU) -m 512M -cdrom $(ISO) -vga std -serial stdio
+	$(QEMU) -m 512M -cdrom $(ISO) -vga std -serial stdio \
+		-netdev user,id=net0 -device e1000,netdev=net0
 
 clean:
 	rm -rf $(BUILD)

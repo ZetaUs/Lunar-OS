@@ -24,6 +24,8 @@ typedef unsigned long long  uint64_t;   /* 8 字节无符号 */
 typedef signed long long    int64_t;    /* 8 字节有符号（颜色渐变插值需要） */
 typedef unsigned long long  size_t;     /* 8 字节，用于长度/偏移 */
 
+#include "net_e1000.h"
+
 /* -----------------------------------------------------------------------------
  * 2. 端口 I/O 与串口调试输出
  *    串口仅用于调试打印（QEMU 加 -serial stdio 可看到），不影响图形界面。
@@ -217,6 +219,7 @@ static int g_tray_open;
 static int g_network_popup_open;
 static int g_volume_popup_open;
 static int g_network_device_ready;
+static int g_network_link_up;
 static int g_network_lease;
 static char g_network_ip_text[16] = "0.0.0.0";
 static int g_volume_percent = 50;
@@ -1387,6 +1390,7 @@ static void browser_address_commit(void);
 static void keyboard_window_toggle(void);
 static void desktop_redraw(void);
 static void desktop_tray_redraw(void);
+static void desktop_network_poll(void);
 static void keyboard_window_sync_underlay(int x, int y, int w, int h);
 
 #define VK_MAX_KEYS 48
@@ -2500,9 +2504,9 @@ static void draw_desktop_tray(void)
     const uint32_t *network_icon;
 
     x = desktop_tray_button_x(0);
-    network_icon = g_network_lease ? g_wifi_on_icon_rgba :
-                   (g_network_device_ready ? g_wifi_off_icon_rgba
-                                           : g_wifi_error_icon_rgba);
+    network_icon = !g_network_device_ready ? g_wifi_error_icon_rgba :
+                   (g_network_lease && g_network_link_up
+                    ? g_wifi_on_icon_rgba : g_wifi_off_icon_rgba);
     fill_round_rect(x, button_y, DESKTOP_TRAY_BUTTON_W, DESKTOP_START_H,
                     8, g_network_popup_open ? RGB(0, 105, 124)
                                             : RGB(0, 72, 88));
@@ -2569,7 +2573,7 @@ static void draw_network_popup(void)
                     RGB(194, 200, 210));
     draw_string("网络（QEMU NAT）", x + 16, y + 12,
                 RGB(39, 45, 56), 18);
-    if (g_network_lease) {
+    if (g_network_lease && g_network_link_up) {
         draw_string("已获取 DHCP 地址", x + 16, y + 40,
                     RGB(39, 45, 56), 16);
         draw_string("IP:", x + 16, y + 66,
@@ -2577,8 +2581,9 @@ static void draw_network_popup(void)
         draw_string(g_network_ip_text, x + 45, y + 66,
                     RGB(39, 45, 56), 16);
     } else if (g_network_device_ready) {
-        draw_string("网卡已就绪，正在获取地址", x + 16, y + 48,
-                    RGB(83, 91, 104), 16);
+        draw_string(g_network_link_up ? "网卡就绪，正在获取地址"
+                                      : "网卡就绪，链路未连接",
+                    x + 16, y + 48, RGB(83, 91, 104), 16);
     } else {
         draw_string("未检测到 e1000 网卡", x + 16, y + 48,
                     RGB(83, 91, 104), 16);
@@ -2594,12 +2599,22 @@ static void draw_volume_popup(void)
     int track_w = VOLUME_POPUP_W - 40;
     int fill_w = track_w * g_volume_percent / 100;
     char percent[5];
+    int percent_pos = 0;
 
-    percent[0] = (char)('0' + g_volume_percent / 100);
-    percent[1] = (char)('0' + (g_volume_percent / 10) % 10);
-    percent[2] = (char)('0' + g_volume_percent % 10);
-    percent[3] = '%';
-    percent[4] = 0;
+    if (g_volume_percent >= 100) {
+        percent[percent_pos++] = '1';
+        percent[percent_pos++] = '0';
+        percent[percent_pos++] = '0';
+    } else {
+        if (g_volume_percent >= 10) {
+            percent[percent_pos++] =
+                (char)('0' + g_volume_percent / 10);
+        }
+        percent[percent_pos++] =
+            (char)('0' + g_volume_percent % 10);
+    }
+    percent[percent_pos++] = '%';
+    percent[percent_pos] = 0;
 
     fill_round_rect(x, y, VOLUME_POPUP_W, VOLUME_POPUP_H, 12,
                     RGB(247, 248, 251));
@@ -2875,6 +2890,67 @@ static void desktop_tray_redraw(void)
     cursor_resume();
 }
 
+static void format_ipv4(char out[16], const uint8_t address[4])
+{
+    int part, pos = 0;
+
+    for (part = 0; part < 4; part++) {
+        uint8_t value = address[part];
+        if (value >= 100) {
+            out[pos++] = (char)('0' + value / 100);
+        }
+        if (value >= 10) {
+            out[pos++] = (char)('0' + (value / 10) % 10);
+        }
+        out[pos++] = (char)('0' + value % 10);
+        if (part != 3) {
+            out[pos++] = '.';
+        }
+    }
+    out[pos] = 0;
+}
+
+static void desktop_network_poll(void)
+{
+    uint8_t address[4] = {0, 0, 0, 0};
+    char previous_ip[16];
+    int previous_link = g_network_link_up;
+    int previous_lease = g_network_lease;
+    int i;
+
+    net_e1000_poll();
+    if (!g_network_device_ready) {
+        return;
+    }
+
+    for (i = 0; i < 16; i++) {
+        previous_ip[i] = g_network_ip_text[i];
+    }
+    g_network_link_up = net_e1000_link_up();
+    g_network_lease = net_e1000_has_lease();
+    if (g_network_lease) {
+        net_e1000_get_ipv4(address);
+    }
+    format_ipv4(g_network_ip_text, address);
+
+    if (previous_link != g_network_link_up ||
+        previous_lease != g_network_lease ||
+        !text_equals(previous_ip, g_network_ip_text)) {
+        if (!previous_lease && g_network_lease) {
+            serial_puts("[lunar] DHCP lease acquired: ");
+            serial_puts(g_network_ip_text);
+            serial_puts("\r\n");
+        }
+        if (g_desktop_active) {
+            if (g_network_popup_open) {
+                desktop_redraw();
+            } else {
+                desktop_tray_redraw();
+            }
+        }
+    }
+}
+
 static void desktop_clock_poll(void)
 {
     uint16_t now;
@@ -2923,7 +2999,6 @@ static void desktop_enter(void)
     rtc_update_strings();
     g_desktop_clock_prev = pit_read();
     g_desktop_clock_acc = 0;
-    g_blink_prev = pit_read();
     g_blink_acc = 0;
     g_caret_on = 1;
     draw_desktop_screen();
@@ -3873,7 +3948,12 @@ static void keyboard_window_open(void)
     g_keyboard_window_w = default_w;
     g_keyboard_window_h = default_h;
     g_keyboard_window_x = (g_width - default_w) / 2;
-    g_keyboard_window_y = (g_height - default_h) / 2;
+    g_keyboard_window_y = g_desktop_active
+        ? g_height - default_h - DESKTOP_BAR_HEIGHT - 8
+        : (g_height - default_h) / 2;
+    if (g_keyboard_window_y < 0) {
+        g_keyboard_window_y = 0;
+    }
     g_keyboard_underlay_valid = 0;
 
     if (g_desktop_active) {
@@ -5458,6 +5538,10 @@ void kmain(uint32_t mb_info_addr)
 
     serial_init();
     serial_puts("[lunar] entered 64-bit long mode\r\n");
+    g_network_device_ready = net_e1000_init();
+    serial_puts(g_network_device_ready
+        ? "[lunar] e1000 adapter initialized; DHCP pending\r\n"
+        : "[lunar] supported e1000 adapter not found\r\n");
 
     /* 11.1 遍历 Multiboot2 标签，寻找帧缓冲与 ACPI RSDP 信息 */
     tag = (mb2_tag *)((uint8_t *)info + 8);
@@ -5565,6 +5649,7 @@ void kmain(uint32_t mb_info_addr)
      *      因此只能忙轮询，这是无中断驱动下的必然选择。 */
     for (;;) {
         mouse_poll();
+        desktop_network_poll();
         input_blink_tick();
         desktop_clock_poll();
     }

@@ -35,7 +35,9 @@ def emit_array(lines, name, values, c_type="unsigned char"):
     lines.append("static const %s %s[%d] = {" % (c_type, name, len(values)))
     for start in range(0, len(values), 16):
         chunk = values[start:start + 16]
-        lines.append("    " + ", ".join(str(value) for value in chunk) + ",")
+        suffix = "u" if c_type == "uint32_t" else ""
+        lines.append("    " + ", ".join(str(value) + suffix
+                                          for value in chunk) + ",")
     lines.append("};")
     lines.append("")
 
