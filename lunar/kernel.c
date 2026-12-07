@@ -1926,6 +1926,150 @@ static uint32_t g_cur_under[CURSOR_SIZE * CURSOR_SIZE];  /* 光标下方背景�
 static uint8_t  g_mouse_packet[3];    /* 正在拼装的鼠标数据包 */
 static int      g_mouse_len;
 static int      g_mouse_left;         /* 左键上一次的状态，用于检测按下沿 */
+static int      g_vmmouse_active;
+static int      g_vmmouse_polling;
+
+#define VMWARE_HYPERVISOR_MAGIC 0x564D5868u
+#define VMWARE_HYPERVISOR_PORT 0x5658u
+#define VMMOUSE_CMD_ABSPOINTER_DATA 39u
+#define VMMOUSE_CMD_ABSPOINTER_STATUS 40u
+#define VMMOUSE_CMD_ABSPOINTER_COMMAND 41u
+#define VMMOUSE_CMD_ABSPOINTER_RESTRICT 86u
+#define VMMOUSE_CMD_ENABLE 0x45414552u
+#define VMMOUSE_CMD_REQUEST_ABSOLUTE 0x53424152u
+#define VMMOUSE_VERSION_ID 0x3442554Au
+#define VMMOUSE_ERROR_MASK 0xFFFF0000u
+#define VMMOUSE_RELATIVE_PACKET 0x00010000u
+#define VMMOUSE_LEFT_BUTTON 0x20u
+#define VMMOUSE_RIGHT_BUTTON 0x10u
+#define VMMOUSE_MIDDLE_BUTTON 0x08u
+
+static void mouse_apply_motion(int dx, int dy);
+
+static int vmmouse_hypervisor_present(void)
+{
+    uint32_t eax = 0x40000000u;
+    uint32_t ebx;
+    uint32_t ecx;
+    uint32_t edx;
+
+    __asm__ __volatile__("cpuid"
+                         : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return ebx == 0x61774D56u && ecx == 0x4D566572u &&
+           edx == 0x65726177u;
+}
+
+static uint32_t vmmouse_hypercall(uint32_t command, uint32_t argument,
+                                 uint32_t *out_ebx, uint32_t *out_ecx,
+                                 uint32_t *out_edx)
+{
+    uint32_t eax = VMWARE_HYPERVISOR_MAGIC;
+    uint32_t ebx = argument;
+    uint32_t ecx = command;
+    uint32_t edx = VMWARE_HYPERVISOR_PORT;
+
+    __asm__ __volatile__("inl %%dx, %%eax"
+                         : "+a"(eax), "+b"(ebx), "+c"(ecx), "+d"(edx)
+                         :
+                         : "memory");
+    if (out_ebx) {
+        *out_ebx = ebx;
+    }
+    if (out_ecx) {
+        *out_ecx = ecx;
+    }
+    if (out_edx) {
+        *out_edx = edx;
+    }
+    return eax;
+}
+
+static int vmmouse_init(void)
+{
+    uint32_t status;
+    uint32_t version;
+
+    if (!vmmouse_hypervisor_present()) {
+        return 0;
+    }
+
+    vmmouse_hypercall(VMMOUSE_CMD_ABSPOINTER_COMMAND, VMMOUSE_CMD_ENABLE,
+                      0, 0, 0);
+    status = vmmouse_hypercall(VMMOUSE_CMD_ABSPOINTER_STATUS, 0, 0, 0, 0);
+    if ((status & 0xFFFFu) == 0 || (status & VMMOUSE_ERROR_MASK) ==
+                                      VMMOUSE_ERROR_MASK) {
+        return 0;
+    }
+
+    version = vmmouse_hypercall(VMMOUSE_CMD_ABSPOINTER_DATA, 1, 0, 0, 0);
+    if (version != VMMOUSE_VERSION_ID) {
+        vmmouse_hypercall(VMMOUSE_CMD_ABSPOINTER_COMMAND, 0xF5u, 0, 0, 0);
+        return 0;
+    }
+
+    vmmouse_hypercall(VMMOUSE_CMD_ABSPOINTER_RESTRICT, 1, 0, 0, 0);
+    vmmouse_hypercall(VMMOUSE_CMD_ABSPOINTER_COMMAND,
+                      VMMOUSE_CMD_REQUEST_ABSOLUTE, 0, 0, 0);
+    g_vmmouse_active = 1;
+    return 1;
+}
+
+static void vmmouse_poll(void)
+{
+    int guard;
+
+    if (!g_vmmouse_active || g_vmmouse_polling) {
+        return;
+    }
+
+    g_vmmouse_polling = 1;
+    for (guard = 0; guard < 8; ++guard) {
+        uint32_t x;
+        uint32_t y;
+        uint32_t z;
+        uint32_t status = vmmouse_hypercall(
+            VMMOUSE_CMD_ABSPOINTER_STATUS, 0, 0, 0, 0);
+        uint32_t queue_length = status & 0xFFFFu;
+
+        if ((status & VMMOUSE_ERROR_MASK) == VMMOUSE_ERROR_MASK ||
+            queue_length == 0 || (queue_length & 3u) != 0) {
+            break;
+        }
+
+        status = vmmouse_hypercall(VMMOUSE_CMD_ABSPOINTER_DATA, 4,
+                                   &x, &y, &z);
+        if ((status & VMMOUSE_ERROR_MASK) == VMMOUSE_ERROR_MASK) {
+            break;
+        }
+
+        if (status & VMMOUSE_RELATIVE_PACKET) {
+            mouse_apply_motion((int32_t)x, -(int32_t)y);
+            continue;
+        }
+
+        {
+            int target_x = (int)(((uint64_t)x * (uint64_t)(g_width - 1)) /
+                                 0xFFFFu);
+            int target_y = (int)(((uint64_t)y * (uint64_t)(g_height - 1)) /
+                                 0xFFFFu);
+            int dx = target_x - g_cur_x;
+            int dy = target_y - g_cur_y;
+            int pressed = (status & VMMOUSE_LEFT_BUTTON) != 0;
+
+            mouse_apply_motion(dx, dy);
+            if (pressed != g_mouse_left) {
+                if (pressed) {
+                    login_click(g_cur_x, g_cur_y);
+                } else if (g_keyboard_window_dragging) {
+                    g_keyboard_window_dragging = 0;
+                    desktop_tray_redraw();
+                }
+                g_mouse_left = pressed;
+            }
+        }
+    }
+    g_vmmouse_polling = 0;
+}
 
 /* 10.9.1 等待输入缓冲可写（bit1 清零），带超时避免无设备时死等 */
 static int ps2_wait_write(void)
