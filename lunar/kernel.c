@@ -21,6 +21,7 @@ typedef unsigned char       uint8_t;    /* 1 字节无符号 */
 typedef unsigned short      uint16_t;   /* 2 字节无符号 */
 typedef unsigned int        uint32_t;   /* 4 字节无符号 */
 typedef unsigned long long  uint64_t;   /* 8 字节无符号 */
+typedef signed int          int32_t;    /* 4 字节有符号 */
 typedef signed long long    int64_t;    /* 8 字节有符号（颜色渐变插值需要） */
 typedef unsigned long long  size_t;     /* 8 字节，用于长度/偏移 */
 
@@ -1984,6 +1985,14 @@ static uint32_t vmmouse_hypercall(uint32_t command, uint32_t argument,
     return eax;
 }
 
+static int32_t vmmouse_signed_value(uint32_t value)
+{
+    if (value <= 0x7FFFFFFFu) {
+        return (int32_t)value;
+    }
+    return -1 - (int32_t)(~value);
+}
+
 static int vmmouse_init(void)
 {
     uint32_t status;
@@ -2043,7 +2052,16 @@ static void vmmouse_poll(void)
         }
 
         if (status & VMMOUSE_RELATIVE_PACKET) {
-            mouse_apply_motion((int32_t)x, -(int32_t)y);
+            int dx = vmmouse_signed_value(x);
+            int dy = vmmouse_signed_value(y);
+            int limit_x = g_width;
+            int limit_y = g_height;
+
+            if (dx > limit_x) dx = limit_x;
+            if (dx < -limit_x) dx = -limit_x;
+            if (dy > limit_y) dy = limit_y;
+            if (dy < -limit_y) dy = -limit_y;
+            mouse_apply_motion(dx, -dy);
             continue;
         }
 
@@ -6171,7 +6189,7 @@ void kmain(uint32_t mb_info_addr)
     if (ps2_init()) {
         serial_puts("[lunar] ps/2 mouse ready\r\n");
     } else {
-        serial_puts("[lunar] ps/2 mouse not available, cursor static\r\n");
+        serial_puts("[lunar] PS/2 mouse unavailable; checking absolute input\r\n");
     }
     if (vmmouse_init()) {
         serial_puts("[lunar] VMware absolute mouse enabled\r\n");
