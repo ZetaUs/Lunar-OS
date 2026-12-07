@@ -4786,6 +4786,8 @@ static void mouse_poll(void)
     int pending_dx = 0;
     int pending_dy = 0;
 
+    vmmouse_poll();
+
     for (guard = 0; guard < 32; guard++) {
         uint8_t status = inb(PS2_STATUS);
         uint8_t data;
@@ -4798,6 +4800,11 @@ static void mouse_poll(void)
 
         if ((status & 0x20) == 0) {
             keyboard_handle(data);          /* 键盘数据，交给输入模块 */
+            continue;
+        }
+
+        if (g_vmmouse_active) {
+            g_mouse_len = 0;
             continue;
         }
 
@@ -6165,6 +6172,9 @@ void kmain(uint32_t mb_info_addr)
         serial_puts("[lunar] ps/2 mouse ready\r\n");
     } else {
         serial_puts("[lunar] ps/2 mouse not available, cursor static\r\n");
+    }
+    if (vmmouse_init()) {
+        serial_puts("[lunar] VMware absolute mouse enabled\r\n");
     }
     keyboard_led_update();
     serial_puts("[lunar] ps/2 keyboard polling enabled\r\n");
