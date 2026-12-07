@@ -3629,6 +3629,15 @@ static void desktop_enter(void)
     g_ime_pinyin[0] = 0;
     g_show_desktop_active = 0;
     g_browser_was_minimized = 0;
+    g_desktop_selected_icons = 0;
+    g_desktop_pointer_down = 0;
+    g_desktop_pointer_icon = -1;
+    g_desktop_pointer_dragging = 0;
+    g_desktop_selection_visible = 0;
+    g_desktop_launch_notice_open = 0;
+    g_desktop_last_icon_click = -1;
+    g_desktop_mouse_prev = pit_read();
+    g_desktop_mouse_ticks = 0;
     g_desktop_active = 1;
     rtc_update_strings();
     g_desktop_clock_prev = pit_read();
@@ -3702,11 +3711,167 @@ static int desktop_control_at(int x, int y)
     return 0;
 }
 
+static void desktop_icon_open(int icon)
+{
+    g_desktop_launch_notice_kind = icon == 3
+                                 ? DESKTOP_NOTICE_HELLO
+                                 : DESKTOP_NOTICE_STORAGE;
+    g_desktop_launch_notice_open = 1;
+    desktop_redraw();
+}
+
+static void desktop_pointer_down(int x, int y)
+{
+    int icon;
+
+    if (g_desktop_launch_notice_open || desktop_control_at(x, y) ||
+        g_start_menu_open || g_tray_open || g_network_popup_open ||
+        g_volume_popup_open) {
+        desktop_click(x, y);
+        return;
+    }
+
+    if (g_browser_open && !g_browser_minimized) {
+        int win_x, win_y, win_w, win_h;
+
+        browser_window_bounds(&win_x, &win_y, &win_w, &win_h);
+        if (inside(x, y, win_x, win_y, win_w, win_h)) {
+            desktop_click(x, y);
+            return;
+        }
+    }
+
+    icon = desktop_icon_at(x, y);
+    g_desktop_pointer_down = 1;
+    g_desktop_pointer_icon = icon;
+    g_desktop_pointer_dragging = 0;
+    g_desktop_pointer_start_x = x;
+    g_desktop_pointer_start_y = y;
+    g_desktop_selection_x = x;
+    g_desktop_selection_y = y;
+
+    if (icon >= 0) {
+        g_desktop_selected_icons = 1 << icon;
+        desktop_redraw();
+    }
+}
+
+static void desktop_pointer_move(int x, int y)
+{
+    int dx;
+    int dy;
+
+    if (!g_desktop_pointer_down || g_desktop_pointer_icon >= 0) {
+        return;
+    }
+
+    dx = x - g_desktop_pointer_start_x;
+    dy = y - g_desktop_pointer_start_y;
+    if (!g_desktop_pointer_dragging &&
+        (dx <= -4 || dx >= 4 || dy <= -4 || dy >= 4)) {
+        g_desktop_pointer_dragging = 1;
+    }
+    if (!g_desktop_pointer_dragging) {
+        return;
+    }
+
+    cursor_suspend();
+    if (g_desktop_selection_visible) {
+        desktop_selection_toggle(g_desktop_pointer_start_x,
+                                 g_desktop_pointer_start_y,
+                                 g_desktop_selection_x,
+                                 g_desktop_selection_y);
+    }
+    g_desktop_selection_x = x;
+    g_desktop_selection_y = y;
+    desktop_selection_toggle(g_desktop_pointer_start_x,
+                             g_desktop_pointer_start_y,
+                             g_desktop_selection_x,
+                             g_desktop_selection_y);
+    g_desktop_selection_visible = 1;
+    cursor_resume();
+}
+
+static void desktop_pointer_up(int x, int y)
+{
+    int icon;
+    int was_dragging;
+
+    if (!g_desktop_pointer_down) {
+        return;
+    }
+    desktop_pointer_move(x, y);
+    was_dragging = g_desktop_pointer_dragging;
+
+    cursor_suspend();
+    if (g_desktop_selection_visible) {
+        desktop_selection_toggle(g_desktop_pointer_start_x,
+                                 g_desktop_pointer_start_y,
+                                 g_desktop_selection_x,
+                                 g_desktop_selection_y);
+        g_desktop_selection_visible = 0;
+    }
+    cursor_resume();
+
+    if (was_dragging) {
+        int left = g_desktop_pointer_start_x < g_desktop_selection_x
+                 ? g_desktop_pointer_start_x : g_desktop_selection_x;
+        int top = g_desktop_pointer_start_y < g_desktop_selection_y
+                ? g_desktop_pointer_start_y : g_desktop_selection_y;
+        int right = g_desktop_pointer_start_x > g_desktop_selection_x
+                  ? g_desktop_pointer_start_x : g_desktop_selection_x;
+        int bottom = g_desktop_pointer_start_y > g_desktop_selection_y
+                   ? g_desktop_pointer_start_y : g_desktop_selection_y;
+        int candidate;
+        int icon_x, icon_y, icon_w, icon_h;
+
+        g_desktop_selected_icons = 0;
+        for (candidate = 0; candidate < DESKTOP_ICON_COUNT; ++candidate) {
+            desktop_icon_bounds(candidate, &icon_x, &icon_y,
+                                &icon_w, &icon_h);
+            if (right >= icon_x && left < icon_x + icon_w &&
+                bottom >= icon_y && top < icon_y + icon_h) {
+                g_desktop_selected_icons |= 1 << candidate;
+            }
+        }
+        g_desktop_last_icon_click = -1;
+    } else {
+        icon = g_desktop_pointer_icon;
+        if (icon >= 0) {
+            if (g_desktop_last_icon_click == icon &&
+                (uint32_t)(g_desktop_mouse_ticks -
+                           g_desktop_last_icon_click_ticks) <=
+                    DESKTOP_DOUBLE_CLICK_TICKS) {
+                g_desktop_last_icon_click = -1;
+                desktop_icon_open(icon);
+            } else {
+                g_desktop_selected_icons = 1 << icon;
+                g_desktop_last_icon_click = icon;
+                g_desktop_last_icon_click_ticks = g_desktop_mouse_ticks;
+            }
+        } else {
+            g_desktop_selected_icons = 0;
+            g_desktop_last_icon_click = -1;
+        }
+    }
+
+    g_desktop_pointer_down = 0;
+    g_desktop_pointer_icon = -1;
+    g_desktop_pointer_dragging = 0;
+    desktop_redraw();
+}
+
 static void desktop_click(int x, int y)
 {
     int menu_y = desktop_menu_y();
     int row_y = menu_y + DESKTOP_MENU_PAD;
     int tray_button;
+
+    if (g_desktop_launch_notice_open) {
+        g_desktop_launch_notice_open = 0;
+        desktop_redraw();
+        return;
+    }
 
     if (g_network_popup_open) {
         if (inside(x, y, network_popup_x(), network_popup_y(),
@@ -4986,6 +5151,11 @@ static void mouse_poll(void)
     int guard;
     int pending_dx = 0;
     int pending_dy = 0;
+    uint16_t now = pit_read();
+
+    g_desktop_mouse_ticks +=
+        (uint32_t)(uint16_t)(g_desktop_mouse_prev - now);
+    g_desktop_mouse_prev = now;
 
     vmmouse_poll();
 
@@ -5048,9 +5218,14 @@ static void mouse_poll(void)
 
                     if (dx != 0 || screen_dy != 0) {
                         cursor_move(dx, screen_dy);
+                        if (g_mouse_left && g_desktop_pointer_down) {
+                            desktop_pointer_move(g_cur_x, g_cur_y);
+                        }
                     }
                     if (pressed) {
                         login_click(g_cur_x, g_cur_y);
+                    } else if (g_desktop_pointer_down) {
+                        desktop_pointer_up(g_cur_x, g_cur_y);
                     } else if (g_keyboard_window_dragging) {
                         g_keyboard_window_dragging = 0;
                         desktop_tray_redraw();
