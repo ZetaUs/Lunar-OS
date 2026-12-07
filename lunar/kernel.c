@@ -245,6 +245,21 @@ static char g_clock_time[9] = "00:00:00";
 static char g_clock_date[9] = "00/00/00";
 static uint16_t g_desktop_clock_prev;
 static uint32_t g_desktop_clock_acc;
+static uint16_t g_desktop_mouse_prev;
+static uint32_t g_desktop_mouse_ticks;
+static uint32_t g_desktop_last_icon_click_ticks;
+static int g_desktop_last_icon_click = -1;
+static int g_desktop_selected_icons;
+static int g_desktop_pointer_down;
+static int g_desktop_pointer_icon = -1;
+static int g_desktop_pointer_dragging;
+static int g_desktop_pointer_start_x;
+static int g_desktop_pointer_start_y;
+static int g_desktop_selection_x;
+static int g_desktop_selection_y;
+static int g_desktop_selection_visible;
+static int g_desktop_launch_notice_open;
+static int g_desktop_launch_notice_kind;
 static int g_show_desktop_active;
 static int g_browser_was_minimized;
 
@@ -1467,6 +1482,10 @@ static void login_click(int x, int y);
 static void login_submit(void);
 static void desktop_enter(void);
 static void desktop_click(int x, int y);
+static void desktop_pointer_down(int x, int y);
+static void desktop_pointer_move(int x, int y);
+static void desktop_pointer_up(int x, int y);
+static void desktop_selection_toggle(int x0, int y0, int x1, int y1);
 static int desktop_control_at(int x, int y);
 static void system_power_off(void);
 static void system_restart(void);
@@ -2307,6 +2326,14 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 #define DESKTOP_ICON_TOP         18
 #define DESKTOP_ICON_STEP        108
 #define DESKTOP_ICON_SIZE        48
+#define DESKTOP_ICON_COUNT       4
+#define DESKTOP_ICON_HIT_X       0
+#define DESKTOP_ICON_HIT_W       92
+#define DESKTOP_ICON_HIT_Y_PAD   4
+#define DESKTOP_ICON_HIT_H       82
+#define DESKTOP_DOUBLE_CLICK_TICKS (PIT_HZ / 2u)
+#define DESKTOP_NOTICE_HELLO     1
+#define DESKTOP_NOTICE_STORAGE   2
 #define DESKTOP_BROWSER_X        68
 #define DESKTOP_BROWSER_W        44
 #define DESKTOP_SHOW_W           24
@@ -3123,21 +3150,162 @@ static void draw_desktop_icons(void)
     int center_x = DESKTOP_ICON_X + DESKTOP_ICON_SIZE / 2;
     int y = DESKTOP_ICON_TOP;
 
+    if (g_desktop_selected_icons & (1 << 0)) {
+        fill_round_rect_alpha(DESKTOP_ICON_HIT_X, y - DESKTOP_ICON_HIT_Y_PAD,
+                              DESKTOP_ICON_HIT_W, DESKTOP_ICON_HIT_H, 8,
+                              RGB(76, 158, 238), 48);
+        draw_round_rect(DESKTOP_ICON_HIT_X, y - DESKTOP_ICON_HIT_Y_PAD,
+                        DESKTOP_ICON_HIT_W, DESKTOP_ICON_HIT_H, 8,
+                        RGB(112, 184, 255));
+    }
     draw_desktop_user_folder_icon(DESKTOP_ICON_X, y);
     draw_desktop_icon_label("用户文件夹", center_x, y + 54);
 
     y += DESKTOP_ICON_STEP;
+    if (g_desktop_selected_icons & (1 << 1)) {
+        fill_round_rect_alpha(DESKTOP_ICON_HIT_X, y - DESKTOP_ICON_HIT_Y_PAD,
+                              DESKTOP_ICON_HIT_W, DESKTOP_ICON_HIT_H, 8,
+                              RGB(76, 158, 238), 48);
+        draw_round_rect(DESKTOP_ICON_HIT_X, y - DESKTOP_ICON_HIT_Y_PAD,
+                        DESKTOP_ICON_HIT_W, DESKTOP_ICON_HIT_H, 8,
+                        RGB(112, 184, 255));
+    }
     draw_desktop_computer_icon(DESKTOP_ICON_X, y);
     draw_desktop_icon_label("此电脑", center_x, y + 54);
 
     y += DESKTOP_ICON_STEP;
+    if (g_desktop_selected_icons & (1 << 2)) {
+        fill_round_rect_alpha(DESKTOP_ICON_HIT_X, y - DESKTOP_ICON_HIT_Y_PAD,
+                              DESKTOP_ICON_HIT_W, DESKTOP_ICON_HIT_H, 8,
+                              RGB(76, 158, 238), 48);
+        draw_round_rect(DESKTOP_ICON_HIT_X, y - DESKTOP_ICON_HIT_Y_PAD,
+                        DESKTOP_ICON_HIT_W, DESKTOP_ICON_HIT_H, 8,
+                        RGB(112, 184, 255));
+    }
     draw_desktop_recycle_icon(DESKTOP_ICON_X, y);
     draw_desktop_icon_label("回收站", center_x, y + 54);
 
     y += DESKTOP_ICON_STEP;
+    if (g_desktop_selected_icons & (1 << 3)) {
+        fill_round_rect_alpha(DESKTOP_ICON_HIT_X, y - DESKTOP_ICON_HIT_Y_PAD,
+                              DESKTOP_ICON_HIT_W, DESKTOP_ICON_HIT_H, 8,
+                              RGB(76, 158, 238), 48);
+        draw_round_rect(DESKTOP_ICON_HIT_X, y - DESKTOP_ICON_HIT_Y_PAD,
+                        DESKTOP_ICON_HIT_W, DESKTOP_ICON_HIT_H, 8,
+                        RGB(112, 184, 255));
+    }
     draw_desktop_hello_shortcut_icon(DESKTOP_ICON_X, y);
     draw_desktop_icon_label(g_hello_lunar_shortcut_name,
                             center_x, y + 54);
+}
+
+static int desktop_icon_bounds(int icon, int *x, int *y, int *w, int *h)
+{
+    if (icon < 0 || icon >= DESKTOP_ICON_COUNT) {
+        return 0;
+    }
+    *x = DESKTOP_ICON_HIT_X;
+    *y = DESKTOP_ICON_TOP + icon * DESKTOP_ICON_STEP -
+         DESKTOP_ICON_HIT_Y_PAD;
+    *w = DESKTOP_ICON_HIT_W;
+    *h = DESKTOP_ICON_HIT_H;
+    return 1;
+}
+
+static int desktop_icon_at(int x, int y)
+{
+    int icon;
+    int icon_x, icon_y, icon_w, icon_h;
+
+    for (icon = 0; icon < DESKTOP_ICON_COUNT; ++icon) {
+        desktop_icon_bounds(icon, &icon_x, &icon_y, &icon_w, &icon_h);
+        if (inside(x, y, icon_x, icon_y, icon_w, icon_h)) {
+            return icon;
+        }
+    }
+    return -1;
+}
+
+static void desktop_selection_toggle(int x0, int y0, int x1, int y1)
+{
+    int left = x0 < x1 ? x0 : x1;
+    int top = y0 < y1 ? y0 : y1;
+    int right = x0 > x1 ? x0 : x1;
+    int bottom = y0 > y1 ? y0 : y1;
+    int width = right - left + 1;
+    int height = bottom - top + 1;
+    int radius = 8;
+    int row;
+
+    if (width < 2 || height < 2) {
+        return;
+    }
+    if (radius * 2 > width) radius = width / 2;
+    if (radius * 2 > height) radius = height / 2;
+
+    for (row = 0; row < height; ++row) {
+        int inset;
+        int span;
+        int col;
+
+        if (!round_span(row, width, height, radius, &inset, &span)) {
+            continue;
+        }
+        for (col = inset; col < inset + span; ++col) {
+            int edge = row < 2 || row >= height - 2 ||
+                       col < inset + 2 || col >= inset + span - 2;
+            int px = left + col;
+            int py = top + row;
+            uint32_t mask = edge ? RGB(0, 72, 128) : RGB(8, 16, 24);
+
+            if (px >= 0 && py >= 0 && px < g_width && py < g_height) {
+                size_t offset = (size_t)py * (size_t)g_pitch +
+                                (size_t)px;
+                g_fb[offset] ^= mask;
+            }
+        }
+    }
+}
+
+static void draw_desktop_launch_notice(void)
+{
+    int width = g_width < 480 ? g_width - 24 : 456;
+    int height = 184;
+    int x;
+    int y;
+
+    if (!g_desktop_launch_notice_open || width < 220 || g_height < height + 24) {
+        return;
+    }
+    x = (g_width - width) / 2;
+    y = (g_height - height) / 2;
+
+    fill_round_rect(x, y, width, height, 14, RGB(247, 248, 251));
+    draw_round_rect(x, y, width, height, 14, RGB(105, 117, 136));
+    fill_round_rect(x + 1, y + 1, width - 2, 42, 13,
+                    RGB(39, 111, 190));
+    fill_rect(x + 1, y + 31, width - 2, 12, RGB(39, 111, 190));
+    draw_string("无法打开此项目", x + 18, y + 12,
+                RGB(255, 255, 255), 18);
+
+    fill_round_rect(x + width - 36, y + 8, 24, 24, 6,
+                    RGB(202, 77, 82));
+    draw_action_line(x + width - 29, y + 15, x + width - 19, y + 25,
+                     RGB(255, 255, 255));
+    draw_action_line(x + width - 19, y + 15, x + width - 29, y + 25,
+                     RGB(255, 255, 255));
+
+    if (g_desktop_launch_notice_kind == DESKTOP_NOTICE_HELLO) {
+        draw_string_center("Hello Lunar.zex 尚未生成，ZEX 加载器也尚未实现。",
+                           g_width / 2, y + 70, RGB(46, 53, 65), 16);
+    } else {
+        draw_string_center("当前系统尚未实现文件系统，暂时无法访问此位置。",
+                           g_width / 2, y + 70, RGB(46, 53, 65), 16);
+    }
+    fill_round_rect(x + width / 2 - 42, y + height - 42, 84, 30, 7,
+                    RGB(39, 111, 190));
+    draw_string_center("确定", g_width / 2, y + height - 35,
+                       RGB(255, 255, 255), 16);
 }
 
 static void draw_desktop_screen(void)
@@ -3149,6 +3317,13 @@ static void draw_desktop_screen(void)
 
     draw_wallpaper_background();
     draw_desktop_icons();
+    if (g_desktop_pointer_dragging) {
+        desktop_selection_toggle(g_desktop_pointer_start_x,
+                                 g_desktop_pointer_start_y,
+                                 g_desktop_selection_x,
+                                 g_desktop_selection_y);
+        g_desktop_selection_visible = 1;
+    }
     if (g_browser_open && !g_browser_minimized) {
         draw_desktop_browser();
     }
@@ -3164,6 +3339,7 @@ static void draw_desktop_screen(void)
     if (g_volume_popup_open) {
         draw_volume_popup();
     }
+    draw_desktop_launch_notice();
 
     fill_round_rect(0, bar_y, g_width,
                     DESKTOP_BAR_HEIGHT + DESKTOP_BAR_RADIUS,
@@ -3194,6 +3370,13 @@ static void draw_desktop_screen(void)
 static void desktop_redraw(void)
 {
     cursor_suspend();
+    if (g_desktop_selection_visible) {
+        desktop_selection_toggle(g_desktop_pointer_start_x,
+                                 g_desktop_pointer_start_y,
+                                 g_desktop_selection_x,
+                                 g_desktop_selection_y);
+        g_desktop_selection_visible = 0;
+    }
     if (g_keyboard_window_visible) {
         g_keyboard_underlay_valid = 0;
     }
