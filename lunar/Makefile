@@ -107,6 +107,8 @@ $(LOGIN_ICON_HEADER): ../image/shutdown.png ../image/restart.png \
                       ../image/WIFI/WIFI-ERROR.png ../image/Volume/0%.png \
                       ../image/Volume/25%.png ../image/Volume/50%.png \
                       ../image/Volume/100%.png ../image/keyboard.png \
+                      Programs/Hello\ Lunar/icon.png \
+                      NSK/Hello\ Lunar.nsk \
                       Programs/Browser/icon.png \
                       Programs/Input\ Method/icon.png \
                       tools/gen_login_icons.py

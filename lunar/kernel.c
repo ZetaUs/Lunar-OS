@@ -2141,6 +2141,10 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 #define DESKTOP_START_X          16
 #define DESKTOP_START_W          44
 #define DESKTOP_START_H          36
+#define DESKTOP_ICON_X           18
+#define DESKTOP_ICON_TOP         18
+#define DESKTOP_ICON_STEP        108
+#define DESKTOP_ICON_SIZE        48
 #define DESKTOP_BROWSER_X        68
 #define DESKTOP_BROWSER_W        44
 #define DESKTOP_SHOW_W           24
@@ -2893,6 +2897,87 @@ static void draw_desktop_start_menu(void)
     }
 }
 
+static void draw_desktop_icon_label(const char *label, int center_x, int y)
+{
+    draw_string_center(label, center_x + 1, y + 1, RGB(20, 24, 32), 16);
+    draw_string_center(label, center_x, y, RGB(255, 255, 255), 16);
+}
+
+static void draw_desktop_user_folder_icon(int x, int y)
+{
+    uint32_t folder = RGB(235, 174, 45);
+    uint32_t badge = RGB(64, 112, 184);
+
+    fill_round_rect(x + 3, y + 11, 42, 34, 5, RGB(187, 126, 28));
+    fill_round_rect(x + 7, y + 7, 21, 12, 4, RGB(241, 190, 69));
+    fill_round_rect(x + 4, y + 14, 42, 30, 5, folder);
+    draw_round_rect(x + 4, y + 14, 42, 30, 5, RGB(255, 224, 139));
+    fill_circle(x + 25, y + 26, 6, badge);
+    fill_round_rect(x + 15, y + 32, 20, 9, 4, badge);
+}
+
+static void draw_desktop_computer_icon(int x, int y)
+{
+    fill_round_rect(x + 3, y + 4, 42, 31, 5, RGB(224, 230, 238));
+    draw_round_rect(x + 3, y + 4, 42, 31, 5, RGB(250, 252, 255));
+    fill_round_rect(x + 7, y + 8, 34, 23, 3, RGB(40, 100, 150));
+    fill_rect(x + 10, y + 11, 28, 2, RGB(105, 179, 220));
+    fill_rect(x + 21, y + 35, 7, 7, RGB(195, 203, 214));
+    fill_round_rect(x + 15, y + 41, 20, 5, 2, RGB(225, 230, 237));
+}
+
+static void draw_desktop_recycle_icon(int x, int y)
+{
+    int i;
+
+    fill_round_rect(x + 9, y + 12, 30, 33, 5, RGB(212, 224, 232));
+    draw_round_rect(x + 9, y + 12, 30, 33, 5, RGB(250, 252, 255));
+    fill_round_rect(x + 6, y + 8, 36, 5, 2, RGB(72, 137, 182));
+    fill_round_rect(x + 18, y + 4, 12, 4, 2, RGB(150, 165, 177));
+    for (i = 0; i < 3; ++i) {
+        fill_round_rect(x + 16 + i * 7, y + 19, 3, 19, 1,
+                        RGB(112, 153, 177));
+    }
+}
+
+static void draw_desktop_hello_shortcut_icon(int x, int y)
+{
+    fill_round_rect(x, y, DESKTOP_ICON_SIZE, DESKTOP_ICON_SIZE, 8,
+                    RGB(248, 249, 253));
+    draw_round_rect(x, y, DESKTOP_ICON_SIZE, DESKTOP_ICON_SIZE, 8,
+                    RGB(224, 229, 239));
+    draw_rgba_icon(g_hello_lunar_icon_rgba, HELLO_LUNAR_ICON_SIZE, x, y);
+    fill_round_rect(x + 1, y + 32, 18, 15, 4, RGB(39, 111, 213));
+    draw_action_line(x + 5, y + 40, x + 13, y + 40,
+                     RGB(255, 255, 255));
+    draw_action_line(x + 10, y + 37, x + 13, y + 40,
+                     RGB(255, 255, 255));
+    draw_action_line(x + 13, y + 40, x + 10, y + 43,
+                     RGB(255, 255, 255));
+}
+
+static void draw_desktop_icons(void)
+{
+    int center_x = DESKTOP_ICON_X + DESKTOP_ICON_SIZE / 2;
+    int y = DESKTOP_ICON_TOP;
+
+    draw_desktop_user_folder_icon(DESKTOP_ICON_X, y);
+    draw_desktop_icon_label("用户文件夹", center_x, y + 54);
+
+    y += DESKTOP_ICON_STEP;
+    draw_desktop_computer_icon(DESKTOP_ICON_X, y);
+    draw_desktop_icon_label("此电脑", center_x, y + 54);
+
+    y += DESKTOP_ICON_STEP;
+    draw_desktop_recycle_icon(DESKTOP_ICON_X, y);
+    draw_desktop_icon_label("回收站", center_x, y + 54);
+
+    y += DESKTOP_ICON_STEP;
+    draw_desktop_hello_shortcut_icon(DESKTOP_ICON_X, y);
+    draw_desktop_icon_label(g_hello_lunar_shortcut_name,
+                            center_x, y + 54);
+}
+
 static void draw_desktop_screen(void)
 {
     int bar_y = desktop_bar_y();
@@ -2901,6 +2986,7 @@ static void draw_desktop_screen(void)
     int show_x = desktop_show_x();
 
     draw_wallpaper_background();
+    draw_desktop_icons();
     if (g_browser_open && !g_browser_minimized) {
         draw_desktop_browser();
     }
