@@ -1486,6 +1486,10 @@ static void desktop_pointer_down(int x, int y);
 static void desktop_pointer_move(int x, int y);
 static void desktop_pointer_up(int x, int y);
 static void desktop_selection_toggle(int x0, int y0, int x1, int y1);
+static void desktop_selection_fill_diff(int old_x0, int old_y0,
+                                       int old_x1, int old_y1, int old_valid,
+                                       int new_x0, int new_y0,
+                                       int new_x1, int new_y1, int new_valid);
 static int desktop_control_at(int x, int y);
 static void system_power_off(void);
 static void system_restart(void);
@@ -2097,6 +2101,8 @@ static void vmmouse_poll(void)
             if (pressed != g_mouse_left) {
                 if (pressed) {
                     login_click(g_cur_x, g_cur_y);
+                } else if (g_desktop_pointer_down) {
+                    desktop_pointer_up(g_cur_x, g_cur_y);
                 } else if (g_keyboard_window_dragging) {
                     g_keyboard_window_dragging = 0;
                     desktop_tray_redraw();
@@ -3237,7 +3243,7 @@ static void desktop_selection_toggle(int x0, int y0, int x1, int y1)
     int radius = 8;
     int row;
 
-    if (width < 2 || height < 2) {
+    if (width < 1 || height < 1) {
         return;
     }
     if (radius * 2 > width) radius = width / 2;
@@ -3246,22 +3252,130 @@ static void desktop_selection_toggle(int x0, int y0, int x1, int y1)
     for (row = 0; row < height; ++row) {
         int inset;
         int span;
+        int border;
         int col;
 
         if (!round_span(row, width, height, radius, &inset, &span)) {
             continue;
         }
-        for (col = inset; col < inset + span; ++col) {
-            int edge = row < 2 || row >= height - 2 ||
-                       col < inset + 2 || col >= inset + span - 2;
-            int px = left + col;
+        border = row < 2 || row >= height - 2 ? span
+               : (span < 2 ? span : 2);
+        for (col = 0; col < border; ++col) {
+            int px = left + inset + col;
             int py = top + row;
-            uint32_t mask = edge ? RGB(0, 72, 128) : RGB(8, 16, 24);
-
             if (px >= 0 && py >= 0 && px < g_width && py < g_height) {
-                size_t offset = (size_t)py * (size_t)g_pitch +
-                                (size_t)px;
-                g_fb[offset] ^= mask;
+                g_fb[(size_t)py * (size_t)g_pitch + (size_t)px] ^=
+                    RGB(0x55, 0x9A, 0xFF);
+            }
+        }
+        if (row >= 2 && row < height - 2 && span > 2) {
+            for (col = span - 2; col < span; ++col) {
+                int px = left + inset + col;
+                int py = top + row;
+                if (col >= 0 && px >= 0 && py >= 0 &&
+                    px < g_width && py < g_height) {
+                    g_fb[(size_t)py * (size_t)g_pitch + (size_t)px] ^=
+                        RGB(0x55, 0x9A, 0xFF);
+                }
+            }
+        }
+    }
+}
+
+static int desktop_selection_row_span(int x0, int y0, int x1, int y1,
+                                      int y, int *span_start, int *span_end)
+{
+    int left = x0 < x1 ? x0 : x1;
+    int top = y0 < y1 ? y0 : y1;
+    int right = x0 > x1 ? x0 : x1;
+    int bottom = y0 > y1 ? y0 : y1;
+    int width = right - left + 1;
+    int height = bottom - top + 1;
+    int radius = 8;
+    int inset;
+    int span;
+
+    if (y < top || y > bottom || width < 1 || height < 1) {
+        return 0;
+    }
+    if (radius * 2 > width) radius = width / 2;
+    if (radius * 2 > height) radius = height / 2;
+    if (!round_span(y - top, width, height, radius, &inset, &span)) {
+        return 0;
+    }
+    *span_start = left + inset;
+    *span_end = *span_start + span;
+    return 1;
+}
+
+static void desktop_selection_xor_span(int y, int x0, int x1)
+{
+    int x;
+
+    if (x0 < 0) x0 = 0;
+    if (x1 > g_width) x1 = g_width;
+    if (y < 0 || y >= g_height || x0 >= x1) {
+        return;
+    }
+    for (x = x0; x < x1; ++x) {
+        g_fb[(size_t)y * (size_t)g_pitch + (size_t)x] ^=
+            RGB(0x20, 0x55, 0x88);
+    }
+}
+
+static void desktop_selection_fill_diff(int old_x0, int old_y0,
+                                        int old_x1, int old_y1, int old_valid,
+                                        int new_x0, int new_y0,
+                                        int new_x1, int new_y1, int new_valid)
+{
+    int old_top = old_y0 < old_y1 ? old_y0 : old_y1;
+    int new_top = new_y0 < new_y1 ? new_y0 : new_y1;
+    int old_bottom = old_y0 > old_y1 ? old_y0 : old_y1;
+    int new_bottom = new_y0 > new_y1 ? new_y0 : new_y1;
+    int top = old_valid && new_valid
+            ? (old_top < new_top ? old_top : new_top)
+            : (old_valid ? old_top : new_top);
+    int bottom = old_valid && new_valid
+               ? (old_bottom > new_bottom ? old_bottom : new_bottom)
+               : (old_valid ? old_bottom : new_bottom);
+    int y;
+
+    if (!old_valid && !new_valid) {
+        return;
+    }
+    if (top < 0) top = 0;
+    if (bottom >= g_height) bottom = g_height - 1;
+
+    for (y = top; y <= bottom; ++y) {
+        int old_start = 0;
+        int old_end = 0;
+        int new_start = 0;
+        int new_end = 0;
+        int has_old = old_valid &&
+            desktop_selection_row_span(old_x0, old_y0, old_x1, old_y1,
+                                       y, &old_start, &old_end);
+        int has_new = new_valid &&
+            desktop_selection_row_span(new_x0, new_y0, new_x1, new_y1,
+                                       y, &new_start, &new_end);
+
+        if (!has_old && has_new) {
+            desktop_selection_xor_span(y, new_start, new_end);
+        } else if (has_old && !has_new) {
+            desktop_selection_xor_span(y, old_start, old_end);
+        } else if (has_old && has_new) {
+            if (old_start < new_start) {
+                desktop_selection_xor_span(
+                    y, old_start, old_end < new_start ? old_end : new_start);
+            } else if (new_start < old_start) {
+                desktop_selection_xor_span(
+                    y, new_start, new_end < old_start ? new_end : old_start);
+            }
+            if (old_end > new_end) {
+                desktop_selection_xor_span(
+                    y, old_start > new_end ? old_start : new_end, old_end);
+            } else if (new_end > old_end) {
+                desktop_selection_xor_span(
+                    y, new_start > old_end ? new_start : old_end, new_end);
             }
         }
     }
@@ -3296,11 +3410,15 @@ static void draw_desktop_launch_notice(void)
                      RGB(255, 255, 255));
 
     if (g_desktop_launch_notice_kind == DESKTOP_NOTICE_HELLO) {
-        draw_string_center("Hello Lunar.zex 尚未生成，ZEX 加载器也尚未实现。",
-                           g_width / 2, y + 70, RGB(46, 53, 65), 16);
+        draw_string_center("Hello Lunar.zex 尚未生成。",
+                           g_width / 2, y + 66, RGB(46, 53, 65), 16);
+        draw_string_center("内核还没有 ZEX 程序加载器。",
+                           g_width / 2, y + 91, RGB(46, 53, 65), 16);
     } else {
-        draw_string_center("当前系统尚未实现文件系统，暂时无法访问此位置。",
-                           g_width / 2, y + 70, RGB(46, 53, 65), 16);
+        draw_string_center("系统尚未实现文件系统。",
+                           g_width / 2, y + 66, RGB(46, 53, 65), 16);
+        draw_string_center("目前无法访问此位置。",
+                           g_width / 2, y + 91, RGB(46, 53, 65), 16);
     }
     fill_round_rect(x + width / 2 - 42, y + height - 42, 84, 30, 7,
                     RGB(39, 111, 190));
@@ -3317,7 +3435,13 @@ static void draw_desktop_screen(void)
 
     draw_wallpaper_background();
     draw_desktop_icons();
-    if (g_desktop_pointer_dragging) {
+    if (g_desktop_pointer_dragging &&
+        g_desktop_pointer_icon < 0 && !g_desktop_selection_visible) {
+        desktop_selection_fill_diff(0, 0, 0, 0, 0,
+                                   g_desktop_pointer_start_x,
+                                   g_desktop_pointer_start_y,
+                                   g_desktop_selection_x,
+                                   g_desktop_selection_y, 1);
         desktop_selection_toggle(g_desktop_pointer_start_x,
                                  g_desktop_pointer_start_y,
                                  g_desktop_selection_x,
@@ -3371,6 +3495,11 @@ static void desktop_redraw(void)
 {
     cursor_suspend();
     if (g_desktop_selection_visible) {
+        desktop_selection_fill_diff(g_desktop_pointer_start_x,
+                                    g_desktop_pointer_start_y,
+                                    g_desktop_selection_x,
+                                    g_desktop_selection_y, 1,
+                                    0, 0, 0, 0, 0);
         desktop_selection_toggle(g_desktop_pointer_start_x,
                                  g_desktop_pointer_start_y,
                                  g_desktop_selection_x,
@@ -3651,6 +3780,11 @@ static void desktop_enter(void)
 
 static int desktop_control_at(int x, int y)
 {
+    if (g_desktop_launch_notice_open ||
+        desktop_icon_at(x, y) >= 0) {
+        return 1;
+    }
+
     if (desktop_tray_button_at(x, y) >= 0 ||
         (g_tray_open &&
          inside(x, y, tray_popup_x(), tray_popup_y(),
@@ -3724,8 +3858,10 @@ static void desktop_pointer_down(int x, int y)
 {
     int icon;
 
-    if (g_desktop_launch_notice_open || desktop_control_at(x, y) ||
-        g_start_menu_open || g_tray_open || g_network_popup_open ||
+    if (g_desktop_launch_notice_open ||
+        (desktop_control_at(x, y) && desktop_icon_at(x, y) < 0) ||
+        g_start_menu_open ||
+        g_tray_open || g_network_popup_open ||
         g_volume_popup_open) {
         desktop_click(x, y);
         return;
@@ -3761,7 +3897,7 @@ static void desktop_pointer_move(int x, int y)
     int dx;
     int dy;
 
-    if (!g_desktop_pointer_down || g_desktop_pointer_icon >= 0) {
+    if (!g_desktop_pointer_down) {
         return;
     }
 
@@ -3774,6 +3910,14 @@ static void desktop_pointer_move(int x, int y)
     if (!g_desktop_pointer_dragging) {
         return;
     }
+    if (g_desktop_pointer_icon >= 0) {
+        g_desktop_selection_x = x;
+        g_desktop_selection_y = y;
+        return;
+    }
+    if (x == g_desktop_selection_x && y == g_desktop_selection_y) {
+        return;
+    }
 
     cursor_suspend();
     if (g_desktop_selection_visible) {
@@ -3782,13 +3926,23 @@ static void desktop_pointer_move(int x, int y)
                                  g_desktop_selection_x,
                                  g_desktop_selection_y);
     }
+    desktop_selection_fill_diff(g_desktop_pointer_start_x,
+                                g_desktop_pointer_start_y,
+                                g_desktop_selection_x,
+                                g_desktop_selection_y,
+                                g_desktop_selection_visible,
+                                g_desktop_pointer_start_x,
+                                g_desktop_pointer_start_y, x, y, 1);
+    g_desktop_selection_visible = 0;
     g_desktop_selection_x = x;
     g_desktop_selection_y = y;
-    desktop_selection_toggle(g_desktop_pointer_start_x,
-                             g_desktop_pointer_start_y,
-                             g_desktop_selection_x,
-                             g_desktop_selection_y);
-    g_desktop_selection_visible = 1;
+    if (g_desktop_pointer_icon < 0) {
+        desktop_selection_toggle(g_desktop_pointer_start_x,
+                                 g_desktop_pointer_start_y,
+                                 g_desktop_selection_x,
+                                 g_desktop_selection_y);
+        g_desktop_selection_visible = 1;
+    }
     cursor_resume();
 }
 
@@ -3802,42 +3956,50 @@ static void desktop_pointer_up(int x, int y)
     }
     desktop_pointer_move(x, y);
     was_dragging = g_desktop_pointer_dragging;
-
-    cursor_suspend();
     if (g_desktop_selection_visible) {
+        cursor_suspend();
+        desktop_selection_fill_diff(g_desktop_pointer_start_x,
+                                    g_desktop_pointer_start_y,
+                                    g_desktop_selection_x,
+                                    g_desktop_selection_y, 1,
+                                    0, 0, 0, 0, 0);
         desktop_selection_toggle(g_desktop_pointer_start_x,
                                  g_desktop_pointer_start_y,
                                  g_desktop_selection_x,
                                  g_desktop_selection_y);
         g_desktop_selection_visible = 0;
+        cursor_resume();
     }
-    cursor_resume();
 
     if (was_dragging) {
-        int left = g_desktop_pointer_start_x < g_desktop_selection_x
-                 ? g_desktop_pointer_start_x : g_desktop_selection_x;
-        int top = g_desktop_pointer_start_y < g_desktop_selection_y
-                ? g_desktop_pointer_start_y : g_desktop_selection_y;
-        int right = g_desktop_pointer_start_x > g_desktop_selection_x
-                  ? g_desktop_pointer_start_x : g_desktop_selection_x;
-        int bottom = g_desktop_pointer_start_y > g_desktop_selection_y
-                   ? g_desktop_pointer_start_y : g_desktop_selection_y;
-        int candidate;
-        int icon_x, icon_y, icon_w, icon_h;
+        if (g_desktop_pointer_icon < 0) {
+            int left = g_desktop_pointer_start_x < g_desktop_selection_x
+                     ? g_desktop_pointer_start_x : g_desktop_selection_x;
+            int top = g_desktop_pointer_start_y < g_desktop_selection_y
+                    ? g_desktop_pointer_start_y : g_desktop_selection_y;
+            int right = g_desktop_pointer_start_x > g_desktop_selection_x
+                      ? g_desktop_pointer_start_x : g_desktop_selection_x;
+            int bottom = g_desktop_pointer_start_y > g_desktop_selection_y
+                       ? g_desktop_pointer_start_y : g_desktop_selection_y;
+            int candidate;
+            int icon_x, icon_y, icon_w, icon_h;
 
-        g_desktop_selected_icons = 0;
-        for (candidate = 0; candidate < DESKTOP_ICON_COUNT; ++candidate) {
-            desktop_icon_bounds(candidate, &icon_x, &icon_y,
-                                &icon_w, &icon_h);
-            if (right >= icon_x && left < icon_x + icon_w &&
-                bottom >= icon_y && top < icon_y + icon_h) {
-                g_desktop_selected_icons |= 1 << candidate;
+            g_desktop_selected_icons = 0;
+            for (candidate = 0; candidate < DESKTOP_ICON_COUNT; ++candidate) {
+                desktop_icon_bounds(candidate, &icon_x, &icon_y,
+                                    &icon_w, &icon_h);
+                if (right >= icon_x && left < icon_x + icon_w &&
+                    bottom >= icon_y && top < icon_y + icon_h) {
+                    g_desktop_selected_icons |= 1 << candidate;
+                }
             }
+        } else {
+            g_desktop_selected_icons = 1 << g_desktop_pointer_icon;
         }
         g_desktop_last_icon_click = -1;
     } else {
         icon = g_desktop_pointer_icon;
-        if (icon >= 0) {
+        if (icon >= 0 && desktop_icon_at(x, y) == icon) {
             if (g_desktop_last_icon_click == icon &&
                 (uint32_t)(g_desktop_mouse_ticks -
                            g_desktop_last_icon_click_ticks) <=
@@ -3850,7 +4012,9 @@ static void desktop_pointer_up(int x, int y)
                 g_desktop_last_icon_click_ticks = g_desktop_mouse_ticks;
             }
         } else {
-            g_desktop_selected_icons = 0;
+            if (icon < 0) {
+                g_desktop_selected_icons = 0;
+            }
             g_desktop_last_icon_click = -1;
         }
     }
@@ -6262,6 +6426,9 @@ static void mouse_apply_motion(int dx, int dy)
         keyboard_window_drag_by(dx, dy);
     } else {
         cursor_move(dx, dy);
+        if (g_mouse_left && g_desktop_pointer_down) {
+            desktop_pointer_move(g_cur_x, g_cur_y);
+        }
     }
 }
 
@@ -6310,7 +6477,7 @@ static void login_click(int x, int y)
     }
 
     if (g_desktop_active) {
-        desktop_click(x, y);
+        desktop_pointer_down(x, y);
         return;
     }
 
