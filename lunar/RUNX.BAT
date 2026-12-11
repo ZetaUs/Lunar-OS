@@ -1,0 +1,1 @@
+qemu-system-x86_64 -m 512M -cdrom build/lunar.iso -vga std -serial stdio -netdev user,id=net0 -device e1000,netdev=net0
