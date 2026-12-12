@@ -1,0 +1,6 @@
+*.o
+*.elf
+*.pe
+*.bin
+*.txt
+*.ppm
