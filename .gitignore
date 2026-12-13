@@ -8,7 +8,6 @@ old/os.iso
 Chat.txt
 error.txt
 *.img
-*.png
 *.log
 *.elf
 *.bin
