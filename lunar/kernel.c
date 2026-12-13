@@ -262,6 +262,14 @@ static int g_desktop_launch_notice_open;
 static int g_desktop_launch_notice_kind;
 static int g_show_desktop_active;
 static int g_browser_was_minimized;
+static int g_hello_window_visible;
+static int g_hello_window_minimized;
+static int g_hello_window_maximized;
+static int g_hello_window_x;
+static int g_hello_window_y;
+static int g_hello_window_w;
+static int g_hello_window_h;
+static int g_hello_was_minimized;
 
 static void system_beep(void)
 {
@@ -2340,6 +2348,8 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 #define DESKTOP_BROWSER_W        44
 #define DESKTOP_TASK_BUTTON_X    120
 #define DESKTOP_TASK_BUTTON_GAP  4
+#define HELLO_WINDOW_WIDTH       680
+#define HELLO_WINDOW_HEIGHT      420
 #define DESKTOP_SHOW_W           24
 #define DESKTOP_EXPAND_W         36
 #define DESKTOP_TRAY_BUTTON_W    36
@@ -2368,6 +2378,13 @@ enum {
     BROWSER_CONTROL_MINIMIZE,
     BROWSER_CONTROL_MAXIMIZE,
     BROWSER_CONTROL_CLOSE
+};
+
+enum {
+    DESKTOP_TASK_BROWSER,
+    DESKTOP_TASK_HELLO,
+    DESKTOP_TASK_KEYBOARD,
+    DESKTOP_TASK_COUNT
 };
 
 static int desktop_bar_y(void)
@@ -2420,21 +2437,40 @@ static int desktop_tray_button_x(int index)
            (DESKTOP_TRAY_BUTTON_W + DESKTOP_TRAY_GAP);
 }
 
-static int desktop_task_button_at(int x, int y)
+static int desktop_task_button_x(int task)
 {
     int button_x = DESKTOP_TASK_BUTTON_X;
 
     if (g_browser_open) {
-        if (inside(x, y, button_x, desktop_start_y(),
-                   DESKTOP_TRAY_BUTTON_W, DESKTOP_START_H)) {
-            return 0;
+        if (task == DESKTOP_TASK_BROWSER) {
+            return button_x;
         }
         button_x += DESKTOP_TRAY_BUTTON_W + DESKTOP_TASK_BUTTON_GAP;
     }
-    if (g_keyboard_window_visible &&
-        inside(x, y, button_x, desktop_start_y(),
-               DESKTOP_TRAY_BUTTON_W, DESKTOP_START_H)) {
-        return 1;
+    if (g_hello_window_visible) {
+        if (task == DESKTOP_TASK_HELLO) {
+            return button_x;
+        }
+        button_x += DESKTOP_TRAY_BUTTON_W + DESKTOP_TASK_BUTTON_GAP;
+    }
+    if (g_keyboard_window_visible && task == DESKTOP_TASK_KEYBOARD) {
+        return button_x;
+    }
+    return -1;
+}
+
+static int desktop_task_button_at(int x, int y)
+{
+    int task;
+
+    for (task = 0; task < DESKTOP_TASK_COUNT; ++task) {
+        int button_x = desktop_task_button_x(task);
+
+        if (button_x >= 0 &&
+            inside(x, y, button_x, desktop_start_y(),
+                   DESKTOP_TRAY_BUTTON_W, DESKTOP_START_H)) {
+            return task;
+        }
     }
     return -1;
 }
@@ -2551,6 +2587,58 @@ static void browser_window_bounds(int *x, int *y, int *w, int *h)
     *y = (g_height - *h) / 2;
 }
 
+static void hello_window_bounds(int *x, int *y, int *w, int *h)
+{
+    if (g_hello_window_maximized) {
+        *x = 8;
+        *y = 8;
+        *w = g_width - 16;
+        *h = g_height - DESKTOP_BAR_HEIGHT - 16;
+        return;
+    }
+
+    *x = g_hello_window_x;
+    *y = g_hello_window_y;
+    *w = g_hello_window_w;
+    *h = g_hello_window_h;
+}
+
+static int hello_window_control_at(int x, int y)
+{
+    int win_x, win_y, win_w, win_h;
+    int control_y;
+
+    if (!g_hello_window_visible || g_hello_window_minimized) {
+        return BROWSER_CONTROL_NONE;
+    }
+    hello_window_bounds(&win_x, &win_y, &win_w, &win_h);
+    control_y = win_y + 7;
+    if (inside(x, y, win_x + win_w - 102, control_y,
+               BROWSER_CONTROL_W, BROWSER_CONTROL_H)) {
+        return BROWSER_CONTROL_MINIMIZE;
+    }
+    if (inside(x, y, win_x + win_w - 70, control_y,
+               BROWSER_CONTROL_W, BROWSER_CONTROL_H)) {
+        return BROWSER_CONTROL_MAXIMIZE;
+    }
+    if (inside(x, y, win_x + win_w - 38, control_y,
+               BROWSER_CONTROL_W, BROWSER_CONTROL_H)) {
+        return BROWSER_CONTROL_CLOSE;
+    }
+    return BROWSER_CONTROL_NONE;
+}
+
+static int hello_window_contains(int x, int y)
+{
+    int win_x, win_y, win_w, win_h;
+
+    if (!g_hello_window_visible || g_hello_window_minimized) {
+        return 0;
+    }
+    hello_window_bounds(&win_x, &win_y, &win_w, &win_h);
+    return inside(x, y, win_x, win_y, win_w, win_h);
+}
+
 static int browser_control_at(int x, int y)
 {
     int win_x, win_y, win_w, win_h;
@@ -2607,6 +2695,28 @@ static void draw_rgba_icon(const uint32_t *rgba, int size, int x, int y)
     for (row = 0; row < size; row++) {
         for (col = 0; col < size; col++) {
             uint32_t pixel = rgba[row * size + col];
+            uint32_t alpha = pixel >> 24;
+            uint32_t color = pixel & 0x00FFFFFFu;
+
+            if (alpha == 255) {
+                put_pixel(x + col, y + row, color);
+            } else if (alpha != 0) {
+                blend_pixel(x + col, y + row, color, alpha);
+            }
+        }
+    }
+}
+
+static void draw_rgba_icon_scaled(const uint32_t *rgba, int source_size,
+                                  int size, int x, int y)
+{
+    int row, col;
+
+    for (row = 0; row < size; ++row) {
+        int source_y = row * source_size / size;
+        for (col = 0; col < size; ++col) {
+            int source_x = col * source_size / size;
+            uint32_t pixel = rgba[source_y * source_size + source_x];
             uint32_t alpha = pixel >> 24;
             uint32_t color = pixel & 0x00FFFFFFu;
 
@@ -2923,28 +3033,35 @@ static void draw_desktop_tray(void)
 static void draw_desktop_task_buttons(void)
 {
     int button_y = desktop_start_y();
-    int button_x = DESKTOP_TASK_BUTTON_X;
-    uint32_t active = RGB(75, 91, 119);
-    uint32_t inactive = RGB(48, 54, 66);
+    int task;
 
-    if (g_browser_open) {
-        int selected = !g_browser_minimized && !g_show_desktop_active;
+    for (task = 0; task < DESKTOP_TASK_COUNT; ++task) {
+        int button_x = desktop_task_button_x(task);
+        int selected;
 
-        fill_round_rect(button_x, button_y, DESKTOP_TRAY_BUTTON_W,
-                        DESKTOP_START_H, 8, selected ? active : inactive);
-        draw_rgba_icon(g_browser_icon_rgba, BROWSER_ICON_SIZE,
-                       button_x + 6, button_y + 6);
-        draw_hline(button_x + 8, button_y + DESKTOP_START_H - 2,
-                   DESKTOP_TRAY_BUTTON_W - 16, RGB(112, 184, 255));
-        button_x += DESKTOP_TRAY_BUTTON_W + DESKTOP_TASK_BUTTON_GAP;
-    }
-    if (g_keyboard_window_visible) {
-        int selected = !g_keyboard_window_minimized;
+        if (button_x < 0) {
+            continue;
+        }
+        selected = task == DESKTOP_TASK_BROWSER
+                 ? !g_browser_minimized && !g_show_desktop_active
+                 : task == DESKTOP_TASK_HELLO
+                 ? !g_hello_window_minimized && !g_show_desktop_active
+                 : !g_keyboard_window_minimized;
 
         fill_round_rect(button_x, button_y, DESKTOP_TRAY_BUTTON_W,
-                        DESKTOP_START_H, 8, selected ? active : inactive);
-        draw_rgba_icon(g_keyboard_icon_rgba, TRAY_ICON_SIZE,
-                       button_x + 6, button_y + 6);
+                        DESKTOP_START_H, 8,
+                        selected ? RGB(75, 91, 119) : RGB(48, 54, 66));
+        if (task == DESKTOP_TASK_BROWSER) {
+            draw_rgba_icon(g_browser_icon_rgba, BROWSER_ICON_SIZE,
+                           button_x + 6, button_y + 6);
+        } else if (task == DESKTOP_TASK_HELLO) {
+            draw_rgba_icon_scaled(g_hello_lunar_icon_rgba,
+                                  HELLO_LUNAR_ICON_SIZE, TRAY_ICON_SIZE,
+                                  button_x + 6, button_y + 6);
+        } else {
+            draw_rgba_icon(g_keyboard_icon_rgba, TRAY_ICON_SIZE,
+                           button_x + 6, button_y + 6);
+        }
         draw_hline(button_x + 8, button_y + DESKTOP_START_H - 2,
                    DESKTOP_TRAY_BUTTON_W - 16, RGB(112, 184, 255));
     }
@@ -3095,6 +3212,55 @@ static void draw_desktop_browser(void)
     draw_string_center("浏览器功能尚未实现", x + w / 2, y + h / 2,
                        RGB(115, 122, 134), 24);
     browser_address_render();
+}
+
+static void draw_desktop_hello_window(void)
+{
+    int x, y, w, h;
+    int control_x;
+    int control_y;
+    uint32_t title = RGB(232, 235, 241);
+    uint32_t ink = RGB(34, 39, 49);
+
+    if (!g_hello_window_visible || g_hello_window_minimized) {
+        return;
+    }
+    hello_window_bounds(&x, &y, &w, &h);
+
+    fill_round_rect(x, y, w, h, 16, RGB(248, 249, 252));
+    draw_round_rect(x, y, w, h, 16, RGB(108, 116, 130));
+    fill_round_rect(x + 1, y + 1, w - 2, 42, 15, title);
+    fill_rect(x + 1, y + 30, w - 2, 13, title);
+    draw_rgba_icon_scaled(g_hello_lunar_icon_rgba,
+                          HELLO_LUNAR_ICON_SIZE, TRAY_ICON_SIZE,
+                          x + 16, y + 9);
+    draw_string("Hello Lunar", x + 48, y + 12, ink, 20);
+
+    control_y = y + 7;
+    control_x = x + w - 102;
+    fill_rect(control_x + 8, control_y + 13, 14, 2, ink);
+    control_x += 32;
+    draw_round_rect(control_x + 9, control_y + 8, 12, 12, 2, ink);
+    control_x += 32;
+    fill_round_rect(control_x, control_y, BROWSER_CONTROL_W,
+                    BROWSER_CONTROL_H, 8, RGB(225, 76, 82));
+    draw_action_line(control_x + 10, control_y + 9,
+                     control_x + 20, control_y + 19, RGB(255, 255, 255));
+    draw_action_line(control_x + 20, control_y + 9,
+                     control_x + 10, control_y + 19, RGB(255, 255, 255));
+
+    fill_round_rect(x + 14, y + 56, w - 28, h - 70, 8,
+                    RGB(255, 255, 255));
+    draw_rgba_icon(g_hello_lunar_icon_rgba, HELLO_LUNAR_ICON_SIZE,
+                   x + (w - HELLO_LUNAR_ICON_SIZE) / 2, y + 92);
+    draw_string_center("你好，Lunar！", x + w / 2, y + 158,
+                       RGB(39, 111, 190), 32);
+    draw_string_center_fit("这是 Lunar OS 的内置示例程序。",
+                           x + w / 2, y + 210, RGB(70, 77, 89),
+                           22, w - 64, 30);
+    draw_string_center_fit("现在可以从任务栏最小化、恢复或关闭此窗口。",
+                           x + w / 2, y + 250, RGB(115, 122, 134),
+                           18, w - 64, 26);
 }
 
 static void draw_desktop_start_menu(void)
@@ -3425,6 +3591,7 @@ static void draw_desktop_screen(void)
         draw_volume_popup();
     }
     draw_desktop_launch_notice();
+    draw_desktop_hello_window();
 
     fill_round_rect(0, bar_y, g_width,
                     DESKTOP_BAR_HEIGHT + DESKTOP_BAR_RADIUS,
