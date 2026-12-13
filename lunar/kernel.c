@@ -2768,6 +2768,8 @@ static void file_manager_open(int view)
     g_start_menu_open = 0;
     g_programs_menu_open = 0;
     g_tray_open = 0;
+    g_network_popup_open = 0;
+    g_volume_popup_open = 0;
     g_desktop_context_open = 0;
 }
 
@@ -4471,6 +4473,7 @@ static void desktop_right_click(int x, int y)
     g_desktop_context_x = x;
     g_desktop_context_y = y;
     g_desktop_context_open = 1;
+    g_desktop_launch_notice_open = 0;
     g_start_menu_open = 0;
     g_programs_menu_open = 0;
     g_tray_open = 0;
@@ -4492,6 +4495,11 @@ static void desktop_pointer_down(int x, int y)
         return;
     }
 
+    if (file_manager_contains(x, y)) {
+        desktop_click(x, y);
+        return;
+    }
+
     if (g_browser_open && !g_browser_minimized) {
         int win_x, win_y, win_w, win_h;
 
@@ -4500,11 +4508,6 @@ static void desktop_pointer_down(int x, int y)
             desktop_click(x, y);
             return;
         }
-    }
-
-    if (file_manager_contains(x, y)) {
-        desktop_click(x, y);
-        return;
     }
 
     if (hello_window_contains(x, y)) {

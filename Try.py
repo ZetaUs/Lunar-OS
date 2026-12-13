@@ -2,7 +2,7 @@ import os
 import sys
 
 cdx = sys.argv[0]
-cdo = os.path.dirname(cdx)
-cd = os.chdir(cdo)
+print(cdx)
+cd = os.path.dirname(cdx)
 print(cd)
-os.system(f"cd {cd}")
+os.chdir(cd)
