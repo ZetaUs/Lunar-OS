@@ -270,6 +270,7 @@ static int g_hello_window_y;
 static int g_hello_window_w;
 static int g_hello_window_h;
 static int g_hello_was_minimized;
+static int g_hello_was_visible;
 
 static void system_beep(void)
 {
@@ -2415,6 +2416,7 @@ static int desktop_clock_x(void)
 static int tray_popup_minimized_count(void)
 {
     return (g_browser_open && g_browser_minimized) +
+           (g_hello_window_visible && g_hello_window_minimized) +
            (g_keyboard_window_visible && g_keyboard_window_minimized);
 }
 
@@ -2510,13 +2512,19 @@ static int tray_popup_program_at(int x, int y)
     if (g_browser_open && g_browser_minimized) {
         item_x = tray_popup_program_x(item++);
         if (inside(x, y, item_x, tray_popup_y() + 10, 48, 48)) {
-            return 0;
+            return DESKTOP_TASK_BROWSER;
+        }
+    }
+    if (g_hello_window_visible && g_hello_window_minimized) {
+        item_x = tray_popup_program_x(item++);
+        if (inside(x, y, item_x, tray_popup_y() + 10, 48, 48)) {
+            return DESKTOP_TASK_HELLO;
         }
     }
     if (g_keyboard_window_visible && g_keyboard_window_minimized) {
         item_x = tray_popup_program_x(item);
         if (inside(x, y, item_x, tray_popup_y() + 10, 48, 48)) {
-            return 1;
+            return DESKTOP_TASK_KEYBOARD;
         }
     }
     return -1;
@@ -2601,6 +2609,13 @@ static void hello_window_bounds(int *x, int *y, int *w, int *h)
     *y = g_hello_window_y;
     *w = g_hello_window_w;
     *h = g_hello_window_h;
+}
+
+static void hello_window_open(void)
+{
+    g_hello_window_visible = 1;
+    g_hello_window_minimized = 0;
+    g_show_desktop_active = 0;
 }
 
 static int hello_window_control_at(int x, int y)
@@ -3088,6 +3103,14 @@ static void draw_tray_popup(void)
             draw_rgba_icon(g_browser_icon_rgba, BROWSER_ICON_SIZE,
                            icon_x + 8, icon_y + 8);
         }
+        if (g_hello_window_visible && g_hello_window_minimized) {
+            icon_x = tray_popup_program_x(item++);
+            fill_round_rect(icon_x, icon_y, 48, 48, 9,
+                            RGB(232, 235, 241));
+            draw_rgba_icon_scaled(g_hello_lunar_icon_rgba,
+                                  HELLO_LUNAR_ICON_SIZE, TRAY_ICON_SIZE,
+                                  icon_x + 12, icon_y + 12);
+        }
         if (g_keyboard_window_visible && g_keyboard_window_minimized) {
             icon_x = tray_popup_program_x(item);
             fill_round_rect(icon_x, icon_y, 48, 48, 9,
@@ -3253,12 +3276,12 @@ static void draw_desktop_hello_window(void)
                     RGB(255, 255, 255));
     draw_rgba_icon(g_hello_lunar_icon_rgba, HELLO_LUNAR_ICON_SIZE,
                    x + (w - HELLO_LUNAR_ICON_SIZE) / 2, y + 92);
-    draw_string_center("你好，Lunar！", x + w / 2, y + 158,
+    draw_string_center("欢迎使用 Lunar OS", x + w / 2, y + 158,
                        RGB(39, 111, 190), 32);
-    draw_string_center_fit("这是 Lunar OS 的内置示例程序。",
+    draw_string_center_fit("这里是你的桌面起点，祝你使用愉快。",
                            x + w / 2, y + 210, RGB(70, 77, 89),
                            22, w - 64, 30);
-    draw_string_center_fit("现在可以从任务栏最小化、恢复或关闭此窗口。",
+    draw_string_center_fit("可通过窗口按钮或任务栏图标管理此欢迎窗口。",
                            x + w / 2, y + 250, RGB(115, 122, 134),
                            18, w - 64, 26);
 }
@@ -3862,6 +3885,9 @@ static void desktop_clock_poll(void)
 
 static void desktop_enter(void)
 {
+    int hello_width = g_width - 32;
+    int hello_height = g_height - 32;
+
     cursor_suspend();
     g_keyboard_window_visible = 0;
     g_keyboard_window_minimized = 0;
@@ -3875,6 +3901,27 @@ static void desktop_enter(void)
     g_browser_open = 0;
     g_browser_minimized = 0;
     g_browser_maximized = 0;
+    g_hello_was_minimized = 0;
+    g_hello_was_visible = 0;
+    g_hello_window_visible = 0;
+    g_hello_window_minimized = 0;
+    g_hello_window_maximized = 0;
+    if (hello_width > HELLO_WINDOW_WIDTH) {
+        hello_width = HELLO_WINDOW_WIDTH;
+    }
+    if (hello_height > HELLO_WINDOW_HEIGHT) {
+        hello_height = HELLO_WINDOW_HEIGHT;
+    }
+    if (hello_width < 320) {
+        hello_width = g_width - 16;
+    }
+    if (hello_height < 240) {
+        hello_height = g_height - 16;
+    }
+    g_hello_window_w = hello_width;
+    g_hello_window_h = hello_height;
+    g_hello_window_x = (g_width - hello_width) / 2;
+    g_hello_window_y = (g_height - hello_height) / 2;
     g_tray_open = 0;
     g_network_popup_open = 0;
     g_volume_popup_open = 0;
@@ -3893,6 +3940,7 @@ static void desktop_enter(void)
     g_desktop_mouse_prev = pit_read();
     g_desktop_mouse_ticks = 0;
     g_desktop_active = 1;
+    hello_window_open();
     rtc_update_strings();
     g_desktop_clock_prev = pit_read();
     g_desktop_clock_acc = 0;
@@ -3930,6 +3978,10 @@ static int desktop_control_at(int x, int y)
     if (g_keyboard_window_visible &&
         (keyboard_window_control_at(x, y) >= 0 ||
          keyboard_window_key_at(x, y) >= 0)) {
+        return 1;
+    }
+
+    if (hello_window_control_at(x, y) != BROWSER_CONTROL_NONE) {
         return 1;
     }
 
@@ -3976,9 +4028,12 @@ static int desktop_control_at(int x, int y)
 
 static void desktop_icon_open(int icon)
 {
-    g_desktop_launch_notice_kind = icon == 3
-                                 ? DESKTOP_NOTICE_HELLO
-                                 : DESKTOP_NOTICE_STORAGE;
+    if (icon == 3) {
+        hello_window_open();
+        desktop_redraw();
+        return;
+    }
+    g_desktop_launch_notice_kind = DESKTOP_NOTICE_STORAGE;
     g_desktop_launch_notice_open = 1;
     desktop_redraw();
 }
@@ -4004,6 +4059,11 @@ static void desktop_pointer_down(int x, int y)
             desktop_click(x, y);
             return;
         }
+    }
+
+    if (hello_window_contains(x, y)) {
+        desktop_click(x, y);
+        return;
     }
 
     icon = desktop_icon_at(x, y);
@@ -4156,6 +4216,25 @@ static void desktop_click(int x, int y)
         return;
     }
 
+    if (hello_window_contains(x, y)) {
+        int control = hello_window_control_at(x, y);
+
+        if (control == BROWSER_CONTROL_MINIMIZE) {
+            g_hello_window_minimized = 1;
+            desktop_redraw();
+        } else if (control == BROWSER_CONTROL_MAXIMIZE) {
+            g_hello_window_maximized = !g_hello_window_maximized;
+            desktop_redraw();
+        } else if (control == BROWSER_CONTROL_CLOSE) {
+            g_hello_window_visible = 0;
+            g_hello_window_minimized = 0;
+            g_hello_window_maximized = 0;
+            g_hello_was_visible = 0;
+            desktop_redraw();
+        }
+        return;
+    }
+
     if (g_network_popup_open) {
         if (inside(x, y, network_popup_x(), network_popup_y(),
                    NETWORK_POPUP_W, NETWORK_POPUP_H)) {
@@ -4214,7 +4293,7 @@ static void desktop_click(int x, int y)
     if (g_tray_open) {
         int minimized_program = tray_popup_program_at(x, y);
 
-        if (minimized_program == 0) {
+        if (minimized_program == DESKTOP_TASK_BROWSER) {
             g_browser_minimized = 0;
             g_browser_was_minimized = 0;
             g_show_desktop_active = 0;
@@ -4223,7 +4302,13 @@ static void desktop_click(int x, int y)
             desktop_redraw();
             return;
         }
-        if (minimized_program == 1) {
+        if (minimized_program == DESKTOP_TASK_HELLO) {
+            hello_window_open();
+            g_tray_open = 0;
+            desktop_redraw();
+            return;
+        }
+        if (minimized_program == DESKTOP_TASK_KEYBOARD) {
             g_keyboard_window_minimized = 0;
             g_keyboard_underlay_valid = 0;
             g_tray_open = 0;
@@ -4235,7 +4320,7 @@ static void desktop_click(int x, int y)
     {
         int task_button = desktop_task_button_at(x, y);
 
-        if (task_button == 0) {
+        if (task_button == DESKTOP_TASK_BROWSER) {
             if (!g_browser_minimized && !g_show_desktop_active) {
                 g_browser_minimized = 1;
             } else {
@@ -4246,7 +4331,16 @@ static void desktop_click(int x, int y)
             desktop_redraw();
             return;
         }
-        if (task_button == 1) {
+        if (task_button == DESKTOP_TASK_HELLO) {
+            if (!g_hello_window_minimized && !g_show_desktop_active) {
+                g_hello_window_minimized = 1;
+            } else {
+                hello_window_open();
+            }
+            desktop_redraw();
+            return;
+        }
+        if (task_button == DESKTOP_TASK_KEYBOARD) {
             if (g_keyboard_window_minimized) {
                 keyboard_window_open();
             } else {
@@ -4325,11 +4419,20 @@ static void desktop_click(int x, int y)
             if (g_browser_open) {
                 g_browser_minimized = g_browser_was_minimized;
             }
+            if (g_hello_was_visible && g_hello_window_visible) {
+                g_hello_window_minimized = g_hello_was_minimized;
+            }
         } else {
             g_browser_was_minimized =
                 g_browser_open && g_browser_minimized;
             if (g_browser_open) {
                 g_browser_minimized = 1;
+            }
+            g_hello_was_visible = g_hello_window_visible;
+            g_hello_was_minimized =
+                g_hello_window_visible && g_hello_window_minimized;
+            if (g_hello_window_visible) {
+                g_hello_window_minimized = 1;
             }
             g_show_desktop_active = 1;
         }
