@@ -2107,6 +2107,17 @@ static void vmmouse_poll(void)
             if (dy > limit_y) dy = limit_y;
             if (dy < -limit_y) dy = -limit_y;
             mouse_apply_motion(dx, -dy);
+            {
+                int right_pressed =
+                    (status & VMMOUSE_RIGHT_BUTTON) != 0;
+
+                if (right_pressed != g_mouse_right) {
+                    if (right_pressed) {
+                        desktop_right_click(g_cur_x, g_cur_y);
+                    }
+                    g_mouse_right = right_pressed;
+                }
+            }
             continue;
         }
 
@@ -2118,6 +2129,8 @@ static void vmmouse_poll(void)
             int dx = target_x - g_cur_x;
             int dy = target_y - g_cur_y;
             int pressed = (status & VMMOUSE_LEFT_BUTTON) != 0;
+            int right_pressed =
+                (status & VMMOUSE_RIGHT_BUTTON) != 0;
 
             mouse_apply_motion(dx, dy);
             if (pressed != g_mouse_left) {
@@ -2130,6 +2143,12 @@ static void vmmouse_poll(void)
                     desktop_tray_redraw();
                 }
                 g_mouse_left = pressed;
+            }
+            if (right_pressed != g_mouse_right) {
+                if (right_pressed) {
+                    desktop_right_click(g_cur_x, g_cur_y);
+                }
+                g_mouse_right = right_pressed;
             }
         }
     }
@@ -6130,8 +6149,10 @@ static void mouse_poll(void)
             {
                 int screen_dy = -dy;
                 int pressed = (flags & 0x01) != 0;
+                int right_pressed = (flags & 0x02) != 0;
 
-                if (pressed != g_mouse_left) {
+                if (pressed != g_mouse_left ||
+                    right_pressed != g_mouse_right) {
                     mouse_apply_motion(pending_dx, pending_dy);
                     pending_dx = 0;
                     pending_dy = 0;
@@ -6142,15 +6163,23 @@ static void mouse_poll(void)
                             desktop_pointer_move(g_cur_x, g_cur_y);
                         }
                     }
-                    if (pressed) {
-                        login_click(g_cur_x, g_cur_y);
-                    } else if (g_desktop_pointer_down) {
-                        desktop_pointer_up(g_cur_x, g_cur_y);
-                    } else if (g_keyboard_window_dragging) {
-                        g_keyboard_window_dragging = 0;
-                        desktop_tray_redraw();
+                    if (pressed != g_mouse_left) {
+                        if (pressed) {
+                            login_click(g_cur_x, g_cur_y);
+                        } else if (g_desktop_pointer_down) {
+                            desktop_pointer_up(g_cur_x, g_cur_y);
+                        } else if (g_keyboard_window_dragging) {
+                            g_keyboard_window_dragging = 0;
+                            desktop_tray_redraw();
+                        }
+                        g_mouse_left = pressed;
                     }
-                    g_mouse_left = pressed;
+                    if (right_pressed != g_mouse_right) {
+                        if (right_pressed) {
+                            desktop_right_click(g_cur_x, g_cur_y);
+                        }
+                        g_mouse_right = right_pressed;
+                    }
                 } else {
                     if ((pending_dx > 0 && dx < 0) ||
                         (pending_dx < 0 && dx > 0) ||
