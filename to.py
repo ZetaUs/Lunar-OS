@@ -1,6 +1,6 @@
 import os
 
-allow_exts = {".keep", ".kt", ".xml", ".txt", ".md", ".gradle", ".kts", ".properties", ".toml", ".ld", ".asm"}
+allow_exts = {".keep", ".kt", ".xml", ".md", ".gradle", ".kts", ".properties", ".toml", ".ld", ".asm", ".h", ".sh", ".c"}
 
 def lf_to_crlf(filepath):
     try:
