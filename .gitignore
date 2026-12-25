@@ -5,6 +5,7 @@ _probe/
 Chat/
 iso/
 
+lunar/build/_probe_rebuild.iso
 old/os.iso
 Chat.txt
 error.txt
