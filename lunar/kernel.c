@@ -4665,6 +4665,9 @@ static void draw_desktop_screen(void)
             draw_notepad_window();
         }
     }
+    if (g_desktop_drag_window != 0) {
+        fill_rect(0, 0, g_width, 6, RGB(255, 60, 60));
+    }
     if (g_start_menu_open) {
         draw_desktop_start_menu();
     }
