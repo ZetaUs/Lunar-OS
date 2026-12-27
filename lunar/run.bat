@@ -4,7 +4,7 @@ setlocal
 
 cd /d "%~dp0"
 
-set GCC=D:\NewX\OS\Try 4\Program\MinGW64\bin\gcc.exe
+set GCC="%~dp0\..\Program\MinGW64\bin\gcc.exe"
 
 echo === 1/3 构建内核 ===
 python tools\gen_cursor.py
