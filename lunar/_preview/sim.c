@@ -74,12 +74,7 @@ int main(int argc, char **argv)
         draw_loading_screen();
 
         /* 复刻 boot_animation 跑到第 3 秒时的画面状态 */
-        int margin = g_spin_r + DOT_RADIUS + 3;
-        int bx = g_spin_cx - margin;
-        int by = g_spin_cy - margin;
-
-        background_rect(bx, by, margin * 2, margin * 2);
-        glow_rect(bx, by, margin * 2, margin * 2, g_glow_cx, g_glow_cy, g_glow_r);
+        spin_cache_restore();
         draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, 9);
 
         save("out_load.bin");

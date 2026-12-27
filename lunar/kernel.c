@@ -34,6 +34,13 @@ extern const uint16_t g_wallpaper_rgb565[];
 
 static uint32_t g_rgb565_lut[65536];
 
+
+#ifndef LUNAR_HOST_PREVIEW
+#define WALLPAPER_BUF_W  1920
+#define WALLPAPER_BUF_H  1080
+static uint32_t g_wallpaper_buf[WALLPAPER_BUF_W * WALLPAPER_BUF_H];
+static int      g_wallpaper_ready;
+#endif
 /* -----------------------------------------------------------------------------
  * 2. 端口 I/O 与串口调试输出
  *    串口仅用于调试打印（QEMU 加 -serial stdio 可看到），不影响图形界面。
@@ -989,61 +996,6 @@ static void draw_logo(int cx, int cy, int size)
 
 #define GLOW_MAX_ALPHA  30                  /* 光晕中心最大不透明度，刻意压低 */
 
-/* 9.4.1 在矩形区域内重绘光晕（供加载圈动画擦除后复原使用）
- *       只处理落在光晕圆内的像素，因此可以把开销限制在一小块区域。
- *       加载圈位于光晕覆盖范围内，若擦除时只铺纯背景，
- *       就会把那块光晕抹成暗方块，所以必须用本函数一起复原。
- */
-static void glow_rect(int x, int y, int w, int h,
-                      int gcx, int gcy, int gradius)
-{
-    uint32_t r2 = (uint32_t)(gradius * gradius);
-    int      j;
-
-    if (gradius <= 0 || w <= 0 || h <= 0) {
-        return;
-    }
-
-    for (j = 0; j < h; j++) {
-        int      py  = y + j;
-        int      dy  = py - gcy;
-        uint32_t dy2 = (uint32_t)(dy * dy);
-        int      half;
-        int      x0;
-        int      x1;
-        int      i;
-
-        if (dy2 >= r2) {
-            continue;                       /* 该行完全在光晕之外 */
-        }
-        half = (int)isqrt(r2 - dy2);
-
-        /* 取「光晕行区间」与「目标矩形」的交集，避免越界与无谓计算 */
-        x0 = gcx - half;
-        x1 = gcx + half;
-        if (x0 < x) {
-            x0 = x;
-        }
-        if (x1 > x + w - 1) {
-            x1 = x + w - 1;
-        }
-
-        for (i = x0; i <= x1; i++) {
-            int      dx = i - gcx;
-            uint32_t d2 = dy2 + (uint32_t)(dx * dx);
-            uint32_t a;
-
-            if (d2 >= r2) {
-                continue;
-            }
-            a = (uint32_t)((uint64_t)(r2 - d2) * GLOW_MAX_ALPHA / r2);
-            if (a > 0) {
-                blend_pixel(i, py, COLOR_GLOW, a);
-            }
-        }
-    }
-}
-
 /* 9.4.2 整片光晕 */
 static void draw_logo_glow(int cx, int cy, int radius)
 {
@@ -1146,6 +1098,20 @@ static void draw_wallpaper_background(void)
         return;
     }
 
+#ifndef LUNAR_HOST_PREVIEW
+    if (g_wallpaper_ready && g_width == WALLPAPER_BUF_W && g_height == WALLPAPER_BUF_H) {
+        for (y = 0; y < g_height; ++y) {
+            const uint32_t *src = g_wallpaper_buf + (size_t)y * WALLPAPER_BUF_W;
+            uint32_t       *dst = g_fb + (size_t)y * (size_t)g_pitch;
+            int             x;
+            for (x = 0; x < g_width; ++x) {
+                dst[x] = src[x];
+            }
+        }
+        return;
+    }
+#endif
+
     if ((uint64_t)g_width * source_height >
         (uint64_t)g_height * source_width) {
         crop_height = (uint32_t)((uint64_t)source_width * g_height /
@@ -1182,6 +1148,20 @@ static void draw_wallpaper_background(void)
         }
         y_fixed += y_step;
     }
+
+#ifndef LUNAR_HOST_PREVIEW
+    if (g_width == WALLPAPER_BUF_W && g_height == WALLPAPER_BUF_H) {
+        for (y = 0; y < g_height; ++y) {
+            const uint32_t *src = g_fb + (size_t)y * (size_t)g_pitch;
+            uint32_t       *dst = g_wallpaper_buf + (size_t)y * WALLPAPER_BUF_W;
+            int             x;
+            for (x = 0; x < g_width; ++x) {
+                dst[x] = src[x];
+            }
+        }
+        g_wallpaper_ready = 1;
+    }
+#endif
 }
 
 /* 10.2 局部重绘背景
@@ -7566,7 +7546,6 @@ static void transition_animation(const char *message, int frame_ms)
     int radius = g_height < 600 ? 20 : 26;
     int text_height = fit_font_height(message, 48, g_width - 64, 48);
     int cy = g_height / 2 - (28 + text_height) / 2;
-    int margin = radius + DOT_RADIUS + 3;
     int elapsed = 0;
     int frame = 0;
     int text_y = cy + radius + 28;
@@ -7580,6 +7559,12 @@ static void transition_animation(const char *message, int frame_ms)
     g_keyboard_underlay_valid = 0;
 
     draw_background();
+
+    g_spin_cx = cx;
+    g_spin_cy = cy;
+    g_spin_r  = radius;
+    spin_cache_save();
+
     draw_spinner(cx, cy, radius, frame);
     draw_string_center_fit(message, cx, text_y, COLOR_TEXT_LIGHT,
                            48, g_width - 64, 48);
@@ -7593,7 +7578,7 @@ static void transition_animation(const char *message, int frame_ms)
         pit_wait_ms(delay);
         elapsed += delay;
         if (elapsed < 3000) {
-            background_rect(cx - margin, cy - margin, margin * 2, margin * 2);
+            spin_cache_restore();
             draw_spinner(cx, cy, radius, ++frame);
         }
     }
@@ -7601,7 +7586,7 @@ static void transition_animation(const char *message, int frame_ms)
 
 static void system_power_off(void)
 {
-    transition_animation("正在关机", 50);
+    transition_animation("正在关机", 33);
     serial_puts("[lunar] requesting power off\r\n");
     acpi_enter_s5();
 
