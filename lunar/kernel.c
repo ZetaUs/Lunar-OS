@@ -8327,6 +8327,8 @@ void kmain(uint32_t mb_info_addr)
     /* 11.4 启动动画 3 秒：加载圈旋转 + CPU 秒数递增 */
     boot_animation(1800);
 
+    wallpaper_prerender();
+
     /* 11.5 切换到登录界面 */
     draw_login_screen();
 
