@@ -265,6 +265,7 @@ static int g_desktop_selection_visible;
 static int g_desktop_drag_window;
 static int g_desktop_drag_off_x;
 static int g_desktop_drag_off_y;
+static uint32_t g_desktop_drag_last_redraw;
 static int g_desktop_launch_notice_open;
 static int g_desktop_launch_notice_kind;
 static int g_desktop_context_open;
@@ -4665,9 +4666,6 @@ static void draw_desktop_screen(void)
             draw_notepad_window();
         }
     }
-    if (g_desktop_drag_window != 0) {
-        fill_rect(0, 0, g_width, 6, RGB(255, 60, 60));
-    }
     if (g_start_menu_open) {
         draw_desktop_start_menu();
     }
@@ -5262,10 +5260,15 @@ static void desktop_pointer_move(int x, int y)
         return;
     }
     if (g_desktop_drag_window != 0) {
+        uint32_t now_ticks = g_desktop_mouse_ticks;
+
         desktop_window_move_to(g_desktop_drag_window,
                                x - g_desktop_drag_off_x,
                                y - g_desktop_drag_off_y);
-        desktop_redraw();
+        if ((uint32_t)(now_ticks - g_desktop_drag_last_redraw) >= 40) {
+            g_desktop_drag_last_redraw = now_ticks;
+            desktop_redraw();
+        }
         return;
     }
     if (g_desktop_pointer_icon >= 0) {
