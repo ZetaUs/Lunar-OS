@@ -8,6 +8,7 @@ lunar/build/_probe_rebuild.iso
 old/os.iso
 Chat.txt
 error.txt
+*.ani
 *.cur
 *.img
 *.log

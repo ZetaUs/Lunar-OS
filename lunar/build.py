@@ -61,10 +61,33 @@ MB2_SEARCH_LIMIT = 32768      # GRUB 只在文件前 32768 字节内搜索 Multi
 ELF_HEADER_OFFSET = 0x1000    # 扁平镜像在 ELF 文件中的起始偏移（4KB 对齐）
 SHDR_OFFSET = 0x800           # 最小节头表的位置（落在文件头与载荷之间的填充区）
 
-# Windows 平台工具链位置（可用环境变量覆盖）
-WIN_TOOLCHAIN = os.environ.get(
-    "LUNAR_WIN_TOOLCHAIN", r"D:\NewX\OS\Try 4\Program\MinGW64\bin")
-WIN_NASM = os.environ.get("LUNAR_WIN_NASM", r"D:\NewX\OS\Program\NASM\nasm.exe")
+# Windows 平台工具链位置：
+#   优先环境变量 LUNAR_WIN_TOOLCHAIN / LUNAR_WIN_NASM；
+#   否则按脚本位置自动推导——Program 目录与 lunar 同级（项目根/Program）；
+#   再不行就在若干候选位置里找第一个真实存在的。
+def _pick_existing(candidates):
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return candidates[0] if candidates else ""
+
+
+_PROJECT_ROOT = os.path.dirname(ROOT)
+_TOOLCHAIN_CANDIDATES = [
+    os.environ.get("LUNAR_WIN_TOOLCHAIN", ""),
+    os.path.join(_PROJECT_ROOT, "Program", "MinGW64", "bin"),
+    os.path.join(_PROJECT_ROOT, "Program", "mingw64", "bin"),
+    r"C:\TDM-GCC-64\bin",
+    r"C:\mingw64\bin",
+]
+_NASM_CANDIDATES = [
+    os.environ.get("LUNAR_WIN_NASM", ""),
+    os.path.join(_PROJECT_ROOT, "Program", "NASM", "nasm.exe"),
+    os.path.join(_PROJECT_ROOT, "Program", "nasm", "nasm.exe"),
+    r"C:\NASM\nasm.exe",
+]
+WIN_TOOLCHAIN = _pick_existing(_TOOLCHAIN_CANDIDATES)
+WIN_NASM = _pick_existing(_NASM_CANDIDATES)
 
 # -----------------------------------------------------------------------------
 # 1. 编译参数
