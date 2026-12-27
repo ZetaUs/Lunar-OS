@@ -32,6 +32,8 @@ extern const uint32_t g_wallpaper_width;
 extern const uint32_t g_wallpaper_height;
 extern const uint16_t g_wallpaper_rgb565[];
 
+static uint32_t g_rgb565_lut[65536];
+
 /* -----------------------------------------------------------------------------
  * 2. 端口 I/O 与串口调试输出
  *    串口仅用于调试打印（QEMU 加 -serial stdio 可看到），不影响图形界面。
@@ -1110,6 +1112,22 @@ static void draw_background(void)
     }
 }
 
+static void rgb565_lut_init(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < 65536; ++i) {
+        uint32_t red   = (i >> 11) & 0x1F;
+        uint32_t green = (i >> 5) & 0x3F;
+        uint32_t blue  = i & 0x1F;
+
+        red   = (red   << 3) | (red   >> 2);
+        green = (green << 2) | (green >> 4);
+        blue  = (blue  << 3) | (blue  >> 2);
+        g_rgb565_lut[i] = RGB(red, green, blue);
+    }
+}
+
 static void draw_wallpaper_background(void)
 {
     uint32_t source_width = g_wallpaper_width;
@@ -1158,14 +1176,8 @@ static void draw_wallpaper_background(void)
         for (x = 0; x < g_width; ++x) {
             uint32_t source_x = crop_x + (x_fixed >> 16);
             uint16_t pixel = g_wallpaper_rgb565[source_row + source_x];
-            uint32_t red = (pixel >> 11) & 0x1F;
-            uint32_t green = (pixel >> 5) & 0x3F;
-            uint32_t blue = pixel & 0x1F;
 
-            red = (red << 3) | (red >> 2);
-            green = (green << 2) | (green >> 4);
-            blue = (blue << 3) | (blue >> 2);
-            destination[x] = RGB(red, green, blue);
+            destination[x] = g_rgb565_lut[pixel];
             x_fixed += x_step;
         }
         y_fixed += y_step;
@@ -1415,8 +1427,8 @@ static void boot_animation(int total_ms)
 
         draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, frame);
 
-        pit_wait_ms(50);
-        elapsed += 50;
+        pit_wait_ms(33);
+        elapsed += 33;
         frame++;
     }
 }
@@ -8101,6 +8113,7 @@ void kmain(uint32_t mb_info_addr)
 
     serial_init();
     serial_puts("[lunar] entered 64-bit long mode\r\n");
+    rgb565_lut_init();
     g_audio_device_ready = audio_hda_init();
     audio_hda_set_volume((unsigned int)g_volume_percent);
     serial_puts(g_audio_device_ready
@@ -8192,7 +8205,7 @@ void kmain(uint32_t mb_info_addr)
     serial_puts("[lunar] loading screen rendered\r\n");
 
     /* 11.4 启动动画 3 秒：加载圈旋转 + CPU 秒数递增 */
-    boot_animation(3000);
+    boot_animation(2400);
 
     /* 11.5 切换到登录界面 */
     draw_login_screen();
