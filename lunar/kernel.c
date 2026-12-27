@@ -1305,6 +1305,58 @@ static int g_glow_cx;
 static int g_glow_cy;
 static int g_glow_r;
 
+/* 加载圈底图快照：背景渐变与光晕在动画期间恒定不变，
+ * 每帧重算（64 位除法 + isqrt + alpha 混合）会拖慢刷新。
+ * 这里把「圈区域」的干净背景快照一次，之后每帧直接贴回，
+ * 仅做单纯拷贝，省去逐像素重算。 */
+#define SPIN_CACHE_DIM  72
+static uint32_t g_spin_cache[SPIN_CACHE_DIM * SPIN_CACHE_DIM];
+static int g_spin_cache_w;
+static int g_spin_cache_h;
+
+static void spin_cache_save(void)
+{
+    int margin = g_spin_r + DOT_RADIUS + 3;
+    int bx     = g_spin_cx - margin;
+    int by     = g_spin_cy - margin;
+    int w      = margin * 2;
+    int h      = margin * 2;
+    int py;
+
+    if (w > SPIN_CACHE_DIM) w = SPIN_CACHE_DIM;
+    if (h > SPIN_CACHE_DIM) h = SPIN_CACHE_DIM;
+
+    g_spin_cache_w = w;
+    g_spin_cache_h = h;
+    for (py = 0; py < h; py++) {
+        const uint32_t *src = g_fb + (size_t)(by + py) * g_pitch + bx;
+        uint32_t       *dst = g_spin_cache + (size_t)py * w;
+        int px;
+        for (px = 0; px < w; px++) {
+            dst[px] = src[px];
+        }
+    }
+}
+
+static void spin_cache_restore(void)
+{
+    int margin = g_spin_r + DOT_RADIUS + 3;
+    int bx     = g_spin_cx - margin;
+    int by     = g_spin_cy - margin;
+    int w      = g_spin_cache_w;
+    int h      = g_spin_cache_h;
+    int py;
+
+    for (py = 0; py < h; py++) {
+        uint32_t       *dst = g_fb + (size_t)(by + py) * g_pitch + bx;
+        const uint32_t *src = g_spin_cache + (size_t)py * w;
+        int px;
+        for (px = 0; px < w; px++) {
+            dst[px] = src[px];
+        }
+    }
+}
+
 /* 秒数绘制函数定义在 draw_loading_screen 之后，这里先声明，供首帧调用。 */
 
 static void draw_loading_screen(void)
@@ -1337,7 +1389,11 @@ static void draw_loading_screen(void)
     g_spin_cy  = spin_cy;
     g_spin_r   = spin_r;
 
-    /* 10.5.4 首帧加载圈 */
+    /* 10.5.4 快照干净底图（背景渐变+光晕，不含圆点），
+     *       动画循环每帧贴回此快照即可，无需重算。 */
+    spin_cache_save();
+
+    /* 10.5.5 首帧加载圈 */
     draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, 0);
 
 }
@@ -1353,15 +1409,9 @@ static void boot_animation(int total_ms)
     int elapsed = 0;
 
     while (elapsed < total_ms) {
-        int margin = g_spin_r + DOT_RADIUS + 3;
-        int bx     = g_spin_cx - margin;
-        int by     = g_spin_cy - margin;
-
-        /* 先恢复背景，再恢复光晕：加载圈整块都落在光晕范围内，
-         * 只铺背景会把光晕抹掉，留下一个可见的暗方块。 */
-        background_rect(bx, by, margin * 2, margin * 2);
-        glow_rect(bx, by, margin * 2, margin * 2,
-                  g_glow_cx, g_glow_cy, g_glow_r);
+        /* 贴回快照的干净底图（背景渐变+光晕），再按新相位重画圈。
+         * 相比逐帧重算 background_rect + glow_rect，省去大量除法/isqrt。 */
+        spin_cache_restore();
 
         draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, frame);
 
@@ -6563,38 +6613,64 @@ static void cursor_restore(void)
     int                bx  = g_cur_x - cd->hot_x;
     int                by  = g_cur_y - cd->hot_y;
     int                row;
-    int                col;
+    int                row_lo, row_hi, col_lo, col_hi;
 
-    for (row = 0; row < cd->size; row++) {
-        for (col = 0; col < cd->size; col++) {
-            put_pixel(bx + col, by + row,
-                      g_cur_under[row * CURSOR_SIZE + col]);
+    row_lo = (by < 0) ? -by : 0;
+    row_hi = (by + CURSOR_SIZE > g_height) ? (g_height - by) : CURSOR_SIZE;
+    col_lo = (bx < 0) ? -bx : 0;
+    col_hi = (bx + CURSOR_SIZE > g_width) ? (g_width - bx) : CURSOR_SIZE;
+
+    for (row = row_lo; row < row_hi; row++) {
+        const uint32_t *snap = g_cur_under + row * CURSOR_SIZE + col_lo;
+        uint32_t       *dst  = g_fb + (size_t)(by + row) * g_pitch + (bx + col_lo);
+        int             len  = col_hi - col_lo;
+
+        while (len-- > 0) {
+            *dst++ = *snap++;
         }
     }
 }
 
 /* 10.9.9 保存光标覆盖处的背景
- *        越界像素记为 0，还原时 put_pixel 会自动裁剪，
- *        因此不会把屏幕外的数据写进帧缓冲。
- */
+ *        越界像素记为 0，还原时只写屏幕内裁剪矩形，因此不会把屏幕外数据写进帧缓冲。
+ *        屏幕内区域按行批量拷贝，省去逐像素分支。 */
 static void cursor_capture(void)
 {
     const cursor_desc *cd  = cursor_current();
     int                bx  = g_cur_x - cd->hot_x;
     int                by  = g_cur_y - cd->hot_y;
     int                row;
-    int                col;
+    int                row_lo, row_hi, col_lo, col_hi;
+
+    row_lo = (by < 0) ? -by : 0;
+    row_hi = (by + CURSOR_SIZE > g_height) ? (g_height - by) : CURSOR_SIZE;
+    col_lo = (bx < 0) ? -bx : 0;
+    col_hi = (bx + CURSOR_SIZE > g_width) ? (g_width - bx) : CURSOR_SIZE;
 
     for (row = 0; row < CURSOR_SIZE; row++) {
-        for (col = 0; col < CURSOR_SIZE; col++) {
-            int      px = bx + col;
-            int      py = by + row;
-            uint32_t c  = 0;
+        uint32_t *snap = g_cur_under + row * CURSOR_SIZE;
+        int       col;
 
-            if (px >= 0 && py >= 0 && px < g_width && py < g_height) {
-                c = g_fb[(size_t)py * (size_t)g_pitch + (size_t)px];
+        if (row < row_lo || row >= row_hi) {
+            for (col = 0; col < CURSOR_SIZE; col++) {
+                snap[col] = 0;
             }
-            g_cur_under[row * CURSOR_SIZE + col] = c;
+            continue;
+        }
+        for (col = 0; col < col_lo; col++) {
+            snap[col] = 0;
+        }
+        {
+            const uint32_t *src = g_fb + (size_t)(by + row) * g_pitch + (bx + col_lo);
+            int             len = col_hi - col_lo;
+            int             c;
+
+            for (c = 0; c < len; c++) {
+                snap[col_lo + c] = src[c];
+            }
+        }
+        for (col = col_hi; col < CURSOR_SIZE; col++) {
+            snap[col] = 0;
         }
     }
 }

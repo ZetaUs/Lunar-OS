@@ -1,24 +1,23 @@
 @echo off
-chcp 65001
 setlocal
 
 cd /d "%~dp0"
 
 set GCC="%~dp0\..\Program\MinGW64\bin\gcc.exe"
 
-echo === 1/3 构建内核 ===
+echo === 1/3 Build kernel ===
 python tools\gen_cursor.py
 if errorlevel 1 goto fail
 python build.py
 if errorlevel 1 goto fail
 
 echo.
-echo === 2/3 编译预览程序 ===
+echo === 2/3 Build preview ===
 "%GCC%" -O2 _preview\sim.c -o _preview\sim.exe
 if errorlevel 1 goto fail
 
 echo.
-echo === 3/3 导出界面截图 ===
+echo === 3/3 Export screenshots ===
 pushd _preview
 sim.exe load
 sim.exe login
@@ -33,9 +32,9 @@ python to_png.py out_hand.bin  out_hand.png
 popd
 
 echo.
-echo === 完成 ===
-echo   构建产物: build\lunar.elf
-echo   预览图  : _preview\out_load.png
+echo === Done ===
+echo   Output:  build\lunar.elf
+echo   Preview: _preview\out_load.png
 echo             _preview\out_login.png
 echo             _preview\out_move.png
 echo             _preview\out_ibeam.png
@@ -44,5 +43,5 @@ exit /b 0
 
 :fail
 echo.
-echo *** 失败，请查看上方错误信息 ***
+echo *** FAILED, see errors above ***
 exit /b 1
