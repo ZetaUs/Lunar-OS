@@ -262,10 +262,6 @@ static int g_desktop_pointer_start_y;
 static int g_desktop_selection_x;
 static int g_desktop_selection_y;
 static int g_desktop_selection_visible;
-static int g_desktop_drag_window;
-static int g_desktop_drag_off_x;
-static int g_desktop_drag_off_y;
-static uint32_t g_desktop_drag_last_redraw;
 static int g_desktop_launch_notice_open;
 static int g_desktop_launch_notice_kind;
 static int g_desktop_context_open;
@@ -2779,71 +2775,6 @@ static void desktop_window_bounds(int window, int *x, int *y,
     }
 }
 
-static int desktop_window_maximized_state(int window)
-{
-    switch (window) {
-    case DESKTOP_WINDOW_BROWSER: return g_browser_maximized;
-    case DESKTOP_WINDOW_HELLO: return g_hello_window_maximized;
-    case DESKTOP_WINDOW_FILES: return g_file_manager_maximized;
-    case DESKTOP_WINDOW_NOTEPAD: return g_notepad_maximized;
-    default: return 0;
-    }
-}
-
-static int desktop_window_title_hit(int window, int x, int y)
-{
-    int win_x, win_y, win_w, win_h;
-
-    if (desktop_window_maximized_state(window)) {
-        return 0;
-    }
-    if (!desktop_window_open_state(window) ||
-        desktop_window_minimized_state(window)) {
-        return 0;
-    }
-    desktop_window_bounds(window, &win_x, &win_y, &win_w, &win_h);
-    if (!inside(x, y, win_x, win_y, win_w, 42)) {
-        return 0;
-    }
-    if (inside(x, y, win_x + win_w - 106, win_y + 4,
-               106, 34)) {
-        return 0;
-    }
-    return 1;
-}
-
-static void desktop_window_move_to(int window, int x, int y)
-{
-    int win_x, win_y, win_w, win_h;
-
-    desktop_window_bounds(window, &win_x, &win_y, &win_w, &win_h);
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x + win_w > g_width) x = g_width - win_w;
-    if (y + win_h > desktop_bar_y()) y = desktop_bar_y() - win_h;
-
-    switch (window) {
-    case DESKTOP_WINDOW_BROWSER:
-        g_browser_x = x;
-        g_browser_y = y;
-        break;
-    case DESKTOP_WINDOW_HELLO:
-        g_hello_window_x = x;
-        g_hello_window_y = y;
-        break;
-    case DESKTOP_WINDOW_FILES:
-        g_file_manager_x = x;
-        g_file_manager_y = y;
-        break;
-    case DESKTOP_WINDOW_NOTEPAD:
-        g_notepad_x = x;
-        g_notepad_y = y;
-        break;
-    default:
-        break;
-    }
-}
-
 static void desktop_window_raise(int window)
 {
     int i;
@@ -5197,29 +5128,13 @@ static void desktop_pointer_down(int x, int y)
     window = desktop_window_at(x, y);
     if (window != 0) {
         int top = desktop_window_top();
-        int win_x, win_y, win_w, win_h;
-
         if (window != top) {
             desktop_window_raise(window);
             desktop_redraw();
         }
-        if (desktop_window_title_hit(window, x, y)) {
-            desktop_window_bounds(window, &win_x, &win_y, &win_w, &win_h);
-            g_desktop_drag_window = window;
-            g_desktop_drag_off_x = x - win_x;
-            g_desktop_drag_off_y = y - win_y;
-            g_desktop_pointer_down = 1;
-            g_desktop_pointer_icon = -1;
-            g_desktop_pointer_dragging = 0;
-            g_desktop_pointer_start_x = x;
-            g_desktop_pointer_start_y = y;
-            return;
-        }
-        g_desktop_drag_window = 0;
         desktop_click(x, y);
         return;
     }
-    g_desktop_drag_window = 0;
 
     if (desktop_control_at(x, y) && desktop_icon_at(x, y) < 0) {
         desktop_click(x, y);
@@ -5257,18 +5172,6 @@ static void desktop_pointer_move(int x, int y)
         g_desktop_pointer_dragging = 1;
     }
     if (!g_desktop_pointer_dragging) {
-        return;
-    }
-    if (g_desktop_drag_window != 0) {
-        uint32_t now_ticks = g_desktop_mouse_ticks;
-
-        desktop_window_move_to(g_desktop_drag_window,
-                               x - g_desktop_drag_off_x,
-                               y - g_desktop_drag_off_y);
-        if ((uint32_t)(now_ticks - g_desktop_drag_last_redraw) >= 40) {
-            g_desktop_drag_last_redraw = now_ticks;
-            desktop_redraw();
-        }
         return;
     }
     if (g_desktop_pointer_icon >= 0) {
@@ -5310,16 +5213,6 @@ static void desktop_pointer_up(int x, int y)
     }
     desktop_pointer_move(x, y);
     was_dragging = g_desktop_pointer_dragging;
-
-    if (g_desktop_drag_window != 0) {
-        g_desktop_drag_window = 0;
-        g_desktop_pointer_down = 0;
-        g_desktop_pointer_icon = -1;
-        g_desktop_pointer_dragging = 0;
-        desktop_redraw();
-        return;
-    }
-
     if (g_desktop_selection_visible) {
         cursor_suspend();
         desktop_selection_toggle(g_desktop_pointer_start_x,
