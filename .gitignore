@@ -2,7 +2,6 @@ __pycache__/
 Program/
 _probe/
 .vscode/
-Chat/
 iso/
 
 lunar/build/_probe_rebuild.iso
