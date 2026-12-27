@@ -36,10 +36,10 @@ echo.
 echo === 完成 ===
 echo   构建产物: build\lunar.elf
 echo   预览图  : _preview\out_load.png
-echo             _preview\out_login.png（箭头居中）
-echo             _preview\out_move.png（移动后）
-echo             _preview\out_ibeam.png（悬停密码框）
-echo             _preview\out_hand.png（悬停按钮）
+echo             _preview\out_login.png
+echo             _preview\out_move.png
+echo             _preview\out_ibeam.png
+echo             _preview\out_hand.png
 exit /b 0
 
 :fail

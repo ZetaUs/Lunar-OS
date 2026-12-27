@@ -16,6 +16,31 @@
 #include <string.h>
 #include "../kernel.c"
 
+/* 壁纸数据由 build/wallpaper.o(ELF64) 提供，无法链入 Windows PE 预览程序；
+ * 预览只绘制登录/加载界面，不调用 draw_wallpaper_background，给 1x1 桩即可。 */
+const uint32_t g_wallpaper_width = 1;
+const uint32_t g_wallpaper_height = 1;
+const uint16_t g_wallpaper_rgb565[] = {0};
+
+/* 音频/网卡实现位于独立的 audio_hda.c / net_e1000.c，预览程序不链入它们，
+ * 这里提供空实现，与 desktop_test.c 的桩保持一致。 */
+int audio_hda_init(void) { return 0; }
+void audio_hda_set_volume(unsigned int percent) { (void)percent; }
+int audio_hda_beep_start(unsigned int frequency_code)
+{
+    (void)frequency_code;
+    return 0;
+}
+void audio_hda_beep_stop(void) {}
+int net_e1000_init(void) { return 0; }
+void net_e1000_poll(void) {}
+int net_e1000_has_lease(void) { return 0; }
+void net_e1000_get_ipv4(unsigned char out[4])
+{
+    out[0] = out[1] = out[2] = out[3] = 0;
+}
+int net_e1000_link_up(void) { return 0; }
+
 static unsigned char g_buffer[1920 * 1080 * 4];
 
 static void save(const char *name)

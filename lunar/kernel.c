@@ -1365,8 +1365,8 @@ static void boot_animation(int total_ms)
 
         draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, frame);
 
-        pit_wait_ms(90);
-        elapsed += 90;
+        pit_wait_ms(50);
+        elapsed += 50;
         frame++;
     }
 }
@@ -7472,7 +7472,7 @@ static int acpi_reset(void)
     return acpi_gas_write_byte(fadt + 116, fadt[128]);
 }
 
-static void transition_animation(const char *message)
+static void transition_animation(const char *message, int frame_ms)
 {
     int cx = g_width / 2;
     int radius = g_height < 600 ? 20 : 26;
@@ -7497,7 +7497,7 @@ static void transition_animation(const char *message)
                            48, g_width - 64, 48);
 
     while (elapsed < 3000) {
-        int delay = 90;
+        int delay = frame_ms;
 
         if (delay > 3000 - elapsed) {
             delay = 3000 - elapsed;
@@ -7513,7 +7513,7 @@ static void transition_animation(const char *message)
 
 static void system_power_off(void)
 {
-    transition_animation("正在关机");
+    transition_animation("正在关机", 50);
     serial_puts("[lunar] requesting power off\r\n");
     acpi_enter_s5();
 
@@ -7532,7 +7532,7 @@ static void system_restart(void)
 {
     uint32_t timeout = 1000000;
 
-    transition_animation("正在重启");
+    transition_animation("正在重启", 90);
     serial_puts("[lunar] requesting restart\r\n");
     if (acpi_reset()) {
         serial_puts("[lunar] ACPI reset requested\r\n");
