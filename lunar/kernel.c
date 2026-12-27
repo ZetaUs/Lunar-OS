@@ -40,6 +40,10 @@ static uint32_t g_rgb565_lut[65536];
 #define WALLPAPER_BUF_H  1080
 static uint32_t g_wallpaper_buf[WALLPAPER_BUF_W * WALLPAPER_BUF_H];
 static int      g_wallpaper_ready;
+static int      g_wallpaper_painted;
+static uint32_t g_backbuf[WALLPAPER_BUF_W * WALLPAPER_BUF_H];
+static uint32_t *g_real_fb;
+static int      g_composite_active;
 #endif
 /* -----------------------------------------------------------------------------
  * 2. 端口 I/O 与串口调试输出
@@ -1093,6 +1097,11 @@ static void draw_wallpaper_background(void)
     uint32_t y_fixed = 0;
     int y;
 
+#ifndef LUNAR_HOST_PREVIEW
+    if (g_wallpaper_painted && g_wallpaper_ready) {
+        return;
+    }
+#endif
     if (g_width <= 0 || g_height <= 0 ||
         source_width == 0 || source_height == 0) {
         return;
@@ -1161,6 +1170,9 @@ static void draw_wallpaper_background(void)
         }
         g_wallpaper_ready = 1;
     }
+#ifndef LUNAR_HOST_PREVIEW
+    g_wallpaper_painted = 1;
+#endif
 #endif
 }
 
@@ -1254,17 +1266,20 @@ static void fill_circle(int cx, int cy, int radius, uint32_t color)
  *       frame 是帧序号，相位 (frame % DOT_COUNT) 决定光弧位置。
  *       光弧固定 2 个点，弧头最亮、后一点暗一档，形成拖尾。
  */
+static void draw_spinner_dots(int cx, int cy, int radius)
+{
+    int i;
+    for (i = 0; i < DOT_COUNT; i++) {
+        int px = cx + (k_dot_dx[i] * radius) / k_dot_norm;
+        int py = cy + (k_dot_dy[i] * radius) / k_dot_norm;
+        fill_circle(px, py, DOT_RADIUS, RGB(52, 52, 58));
+    }
+}
+
 static void draw_spinner(int cx, int cy, int radius, int frame)
 {
     int i;
 
-    /* 先铺整圈暗点 */
-    for (i = 0; i < DOT_COUNT; i++) {
-        int px = cx + (k_dot_dx[i] * radius) / k_dot_norm;
-        int py = cy + (k_dot_dy[i] * radius) / k_dot_norm;
-
-        fill_circle(px, py, DOT_RADIUS, RGB(52, 52, 58));
-    }
 
     /* 再叠亮弧：弧头最亮，向后两个点逐渐变暗 */
     for (i = 0; i < 2; i++) {
@@ -1383,6 +1398,7 @@ static void draw_loading_screen(void)
 
     /* 10.5.4 快照干净底图（背景渐变+光晕，不含圆点），
      *       动画循环每帧贴回此快照即可，无需重算。 */
+    draw_spinner_dots(g_spin_cx, g_spin_cy, g_spin_r);
     spin_cache_save();
 
     /* 10.5.5 首帧加载圈 */
@@ -1407,8 +1423,8 @@ static void boot_animation(int total_ms)
 
         draw_spinner(g_spin_cx, g_spin_cy, g_spin_r, frame);
 
-        pit_wait_ms(33);
-        elapsed += 33;
+        pit_wait_ms(20);
+        elapsed += 20;
         frame++;
     }
 }
@@ -3201,6 +3217,29 @@ static int notepad_window_control_at(int x, int y)
     return BROWSER_CONTROL_NONE;
 }
 
+static void desktop_restore_wallpaper_region(int x, int y, int w, int h)
+{
+#ifndef LUNAR_HOST_PREVIEW
+    int row;
+
+    if (!g_wallpaper_ready) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_width) w = g_width - x;
+    if (y + h > g_height) h = g_height - y;
+    if (w <= 0 || h <= 0) return;
+
+    for (row = 0; row < h; ++row) {
+        const uint32_t *src = g_wallpaper_buf + (size_t)(y + row) * WALLPAPER_BUF_W + x;
+        uint32_t       *dst = g_fb + (size_t)(y + row) * (size_t)g_pitch + x;
+        int             col;
+        for (col = 0; col < w; ++col) {
+            dst[col] = src[col];
+        }
+    }
+#endif
+}
+
 static void desktop_window_close(int window)
 {
     switch (window) {
@@ -3232,6 +3271,11 @@ static void desktop_window_close(int window)
     default:
         return;
     }
+    {
+        int rx, ry, rw, rh;
+        desktop_window_bounds(window, &rx, &ry, &rw, &rh);
+        desktop_restore_wallpaper_region(rx, ry, rw, rh);
+    }
     desktop_window_remove(window);
 }
 
@@ -3258,7 +3302,6 @@ static void desktop_window_click(int window, int x, int y)
             desktop_redraw();
         } else if (control == BROWSER_CONTROL_CLOSE) {
             desktop_window_close(window);
-            desktop_redraw();
         } else {
             g_browser_address_focus = 0;
             g_notepad_focus = 0;
@@ -3276,7 +3319,6 @@ static void desktop_window_click(int window, int x, int y)
             desktop_redraw();
         } else if (control == BROWSER_CONTROL_CLOSE) {
             desktop_window_close(window);
-            desktop_redraw();
         }
         return;
     }
@@ -3291,7 +3333,6 @@ static void desktop_window_click(int window, int x, int y)
             desktop_redraw();
         } else if (control == BROWSER_CONTROL_CLOSE) {
             desktop_window_close(window);
-            desktop_redraw();
         } else if (nav >= 0) {
             g_file_manager_view = nav;
             desktop_redraw();
@@ -3311,7 +3352,6 @@ static void desktop_window_click(int window, int x, int y)
             desktop_redraw();
         } else if (control == BROWSER_CONTROL_CLOSE) {
             desktop_window_close(window);
-            desktop_redraw();
         } else {
             g_notepad_focus =
                 inside(x, y, win_x + 12, win_y + 52, win_w - 24, win_h - 94);
@@ -4681,8 +4721,39 @@ static void draw_desktop_screen(void)
               DESKTOP_START_H - 4, RGB(246, 248, 252));
 }
 
+static void desktop_composite_begin(void)
+{
+#ifndef LUNAR_HOST_PREVIEW
+    if (g_width == WALLPAPER_BUF_W && g_height == WALLPAPER_BUF_H) {
+        g_real_fb = g_fb;
+        g_fb = g_backbuf;
+        g_composite_active = 1;
+    }
+#endif
+}
+
+static void desktop_composite_end(void)
+{
+#ifndef LUNAR_HOST_PREVIEW
+    if (g_composite_active) {
+        int row;
+        for (row = 0; row < g_height; ++row) {
+            const uint32_t *src = g_backbuf + (size_t)row * WALLPAPER_BUF_W;
+            uint32_t       *dst = g_real_fb + (size_t)row * (size_t)g_pitch;
+            int             col;
+            for (col = 0; col < g_width; ++col) {
+                dst[col] = src[col];
+            }
+        }
+        g_fb = g_real_fb;
+        g_composite_active = 0;
+    }
+#endif
+}
+
 static void desktop_redraw(void)
 {
+    desktop_composite_begin();
     cursor_suspend();
     if (g_desktop_selection_visible) {
         desktop_selection_toggle(g_desktop_pointer_start_x,
@@ -4700,6 +4771,7 @@ static void desktop_redraw(void)
     }
     g_cursor_id = cursor_pick_id(g_cur_x, g_cur_y);
     cursor_resume();
+    desktop_composite_end();
 }
 
 static uint8_t cmos_read(uint8_t reg)
@@ -7563,6 +7635,7 @@ static void transition_animation(const char *message, int frame_ms)
     g_spin_cx = cx;
     g_spin_cy = cy;
     g_spin_r  = radius;
+    draw_spinner_dots(cx, cy, radius);
     spin_cache_save();
 
     draw_spinner(cx, cy, radius, frame);
@@ -8190,7 +8263,7 @@ void kmain(uint32_t mb_info_addr)
     serial_puts("[lunar] loading screen rendered\r\n");
 
     /* 11.4 启动动画 3 秒：加载圈旋转 + CPU 秒数递增 */
-    boot_animation(2400);
+    boot_animation(1800);
 
     /* 11.5 切换到登录界面 */
     draw_login_screen();
