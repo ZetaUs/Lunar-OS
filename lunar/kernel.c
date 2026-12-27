@@ -1176,6 +1176,70 @@ static void draw_wallpaper_background(void)
 #endif
 }
 
+#ifndef LUNAR_HOST_PREVIEW
+static void wallpaper_prerender(void)
+{
+    uint32_t source_width = g_wallpaper_width;
+    uint32_t source_height = g_wallpaper_height;
+    uint32_t crop_x = 0;
+    uint32_t crop_y = 0;
+    uint32_t crop_width = source_width;
+    uint32_t crop_height = source_height;
+    uint32_t x_step;
+    uint32_t y_step;
+    uint32_t y_fixed = 0;
+    int y;
+
+    if (g_wallpaper_ready) {
+        return;
+    }
+    if (g_width != WALLPAPER_BUF_W || g_height != WALLPAPER_BUF_H) {
+        return;
+    }
+    if (source_width == 0 || source_height == 0) {
+        return;
+    }
+
+    if ((uint64_t)g_width * source_height >
+        (uint64_t)g_height * source_width) {
+        crop_height = (uint32_t)((uint64_t)source_width * g_height /
+                                 (uint32_t)g_width);
+        if (crop_height == 0) {
+            crop_height = 1;
+        }
+        crop_y = (source_height - crop_height) / 2;
+    } else {
+        crop_width = (uint32_t)((uint64_t)source_height * g_width /
+                                (uint32_t)g_height);
+        if (crop_width == 0) {
+            crop_width = 1;
+        }
+        crop_x = (source_width - crop_width) / 2;
+    }
+
+    x_step = (uint32_t)(((uint64_t)crop_width << 16) / (uint32_t)g_width);
+    y_step = (uint32_t)(((uint64_t)crop_height << 16) / (uint32_t)g_height);
+    for (y = 0; y < g_height; ++y) {
+        uint32_t source_y = crop_y + (y_fixed >> 16);
+        uint32_t x_fixed = 0;
+        uint32_t *destination =
+            g_wallpaper_buf + (size_t)y * WALLPAPER_BUF_W;
+        uint32_t source_row = source_y * source_width;
+        int x;
+
+        for (x = 0; x < g_width; ++x) {
+            uint32_t source_x = crop_x + (x_fixed >> 16);
+            uint16_t pixel = g_wallpaper_rgb565[source_row + source_x];
+
+            destination[x] = g_rgb565_lut[pixel];
+            x_fixed += x_step;
+        }
+        y_fixed += y_step;
+    }
+    g_wallpaper_ready = 1;
+}
+#endif
+
 /* 10.2 局部重绘背景
  *      加载圈每帧要擦掉上一帧，用这个函数把那一小块按同样的渐变填回去。
  *      比整屏重绘快得多，且因为逐行取色，不会出现色块接缝。
@@ -4753,7 +4817,6 @@ static void desktop_composite_end(void)
 
 static void desktop_redraw(void)
 {
-    desktop_composite_begin();
     cursor_suspend();
     if (g_desktop_selection_visible) {
         desktop_selection_toggle(g_desktop_pointer_start_x,
@@ -4771,7 +4834,6 @@ static void desktop_redraw(void)
     }
     g_cursor_id = cursor_pick_id(g_cur_x, g_cur_y);
     cursor_resume();
-    desktop_composite_end();
 }
 
 static uint8_t cmos_read(uint8_t reg)
