@@ -3,7 +3,6 @@
 This project contains various directories and files related to different aspects of a software development setup.
 
 ## Directories
-- **HTML**: Contains HTML files and related resources, such as `index.html`.
 - **HZK**: Likely contains font data or related files.
 - **image**: Stores image files used in the project.
 - **lunar**: Possibly related to lunar calculations or data.
