@@ -9,6 +9,7 @@ old/os.iso
 /install/build/
 Chat.txt
 error.txt
+*.pe
 *.ani
 *.cur
 *.img
