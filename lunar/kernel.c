@@ -275,7 +275,10 @@ static int g_desktop_selection_x;
 static int g_desktop_selection_y;
 static int g_desktop_selection_visible;
 static int g_desktop_window_dragging;
+static int g_desktop_window_drag_pending;
 static int g_desktop_drag_window;
+static int g_desktop_window_drag_start_x;
+static int g_desktop_window_drag_start_y;
 static int g_desktop_launch_notice_open;
 static int g_desktop_launch_notice_kind;
 static int g_desktop_context_open;
@@ -2130,6 +2133,31 @@ static int      g_vmmouse_polling;
 
 static void mouse_apply_motion(int dx, int dy);
 
+static void mouse_left_button_update(int pressed)
+{
+    if (pressed == g_mouse_left) {
+        return;
+    }
+
+    if (pressed) {
+        login_click(g_cur_x, g_cur_y);
+    } else if (g_desktop_window_dragging) {
+        g_desktop_window_dragging = 0;
+        g_desktop_window_drag_pending = 0;
+        g_desktop_drag_window = 0;
+    } else if (g_desktop_window_drag_pending) {
+        g_desktop_window_drag_pending = 0;
+        g_desktop_drag_window = 0;
+        desktop_click(g_cur_x, g_cur_y);
+    } else if (g_desktop_pointer_down) {
+        desktop_pointer_up(g_cur_x, g_cur_y);
+    } else if (g_keyboard_window_dragging) {
+        g_keyboard_window_dragging = 0;
+        desktop_tray_redraw();
+    }
+    g_mouse_left = pressed;
+}
+
 static int vmmouse_hypervisor_present(void)
 {
     uint32_t eax = 0x40000000u;
@@ -2237,6 +2265,7 @@ static void vmmouse_poll(void)
         if (status & VMMOUSE_RELATIVE_PACKET) {
             int dx = vmmouse_signed_value(x);
             int dy = vmmouse_signed_value(y);
+            int pressed = (status & VMMOUSE_LEFT_BUTTON) != 0;
             int limit_x = g_width;
             int limit_y = g_height;
 
@@ -2245,6 +2274,7 @@ static void vmmouse_poll(void)
             if (dy > limit_y) dy = limit_y;
             if (dy < -limit_y) dy = -limit_y;
             mouse_apply_motion(dx, -dy);
+            mouse_left_button_update(pressed);
             {
                 int right_pressed =
                     (status & VMMOUSE_RIGHT_BUTTON) != 0;
@@ -2271,20 +2301,7 @@ static void vmmouse_poll(void)
                 (status & VMMOUSE_RIGHT_BUTTON) != 0;
 
             mouse_apply_motion(dx, dy);
-            if (pressed != g_mouse_left) {
-                if (pressed) {
-                    login_click(g_cur_x, g_cur_y);
-                } else if (g_desktop_window_dragging) {
-                    g_desktop_window_dragging = 0;
-                    g_desktop_drag_window = 0;
-                } else if (g_desktop_pointer_down) {
-                    desktop_pointer_up(g_cur_x, g_cur_y);
-                } else if (g_keyboard_window_dragging) {
-                    g_keyboard_window_dragging = 0;
-                    desktop_tray_redraw();
-                }
-                g_mouse_left = pressed;
-            }
+            mouse_left_button_update(pressed);
             if (right_pressed != g_mouse_right) {
                 if (right_pressed) {
                     desktop_right_click(g_cur_x, g_cur_y);
@@ -2970,18 +2987,6 @@ static int desktop_window_at(int x, int y)
         }
     }
     return 0;
-}
-
-static int desktop_window_title_hit(int window, int x, int y)
-{
-    int win_x, win_y, win_w, win_h;
-
-    if (window <= 0) {
-        return 0;
-    }
-    desktop_window_bounds(window, &win_x, &win_y, &win_w, &win_h);
-    return inside(x, y, win_x + 8, win_y + 2,
-                  win_w - 116, 40);
 }
 
 static int desktop_window_maximized(int window)
@@ -5209,6 +5214,7 @@ static void desktop_enter(void)
     g_desktop_pointer_icon = -1;
     g_desktop_pointer_dragging = 0;
     g_desktop_window_dragging = 0;
+    g_desktop_window_drag_pending = 0;
     g_desktop_drag_window = 0;
     g_desktop_selection_visible = 0;
     g_desktop_launch_notice_open = 0;
@@ -5368,6 +5374,7 @@ static void desktop_pointer_down(int x, int y)
 {
     int icon;
     int window;
+    int interactive;
 
     if (g_desktop_launch_notice_open || g_desktop_context_open ||
         g_start_menu_open ||
@@ -5384,11 +5391,31 @@ static void desktop_pointer_down(int x, int y)
             desktop_window_raise(window);
             desktop_redraw();
         }
-        if (window == desktop_window_top() &&
-            !desktop_window_maximized(window) &&
-            desktop_window_title_hit(window, x, y)) {
-            g_desktop_window_dragging = 1;
+        if (window != desktop_window_top() ||
+            desktop_window_maximized(window)) {
+            desktop_click(x, y);
+            return;
+        }
+        if (window == DESKTOP_WINDOW_BROWSER) {
+            interactive = browser_control_at(x, y) != BROWSER_CONTROL_NONE ||
+                          browser_address_hit(x, y);
+        } else if (window == DESKTOP_WINDOW_HELLO) {
+            interactive = hello_window_control_at(x, y) !=
+                          BROWSER_CONTROL_NONE;
+        } else if (window == DESKTOP_WINDOW_FILES) {
+            interactive = file_manager_control_at(x, y) !=
+                          BROWSER_CONTROL_NONE ||
+                          file_manager_nav_at(x, y) >= 0;
+        } else {
+            interactive = notepad_window_control_at(x, y) !=
+                          BROWSER_CONTROL_NONE;
+        }
+        if (!interactive) {
+            g_desktop_window_dragging = 0;
+            g_desktop_window_drag_pending = 1;
             g_desktop_drag_window = window;
+            g_desktop_window_drag_start_x = x;
+            g_desktop_window_drag_start_y = y;
             return;
         }
         desktop_click(x, y);
@@ -5533,6 +5560,18 @@ static void desktop_pointer_up(int x, int y)
     g_desktop_pointer_down = 0;
     g_desktop_pointer_icon = -1;
     g_desktop_pointer_dragging = 0;
+    desktop_redraw();
+}
+
+static void desktop_start_menu_toggle(void)
+{
+    g_start_menu_open = !g_start_menu_open;
+    g_programs_menu_open = 0;
+    g_tray_open = 0;
+    g_network_popup_open = 0;
+    g_volume_popup_open = 0;
+    g_desktop_context_open = 0;
+    g_desktop_launch_notice_open = 0;
     desktop_redraw();
 }
 
@@ -5760,12 +5799,7 @@ static void desktop_click(int x, int y)
 
     if (inside(x, y, DESKTOP_START_X, desktop_start_y(),
                DESKTOP_START_W, DESKTOP_START_H)) {
-        g_start_menu_open = !g_start_menu_open;
-        g_programs_menu_open = 0;
-        g_tray_open = 0;
-        g_network_popup_open = 0;
-        g_volume_popup_open = 0;
-        desktop_redraw();
+        desktop_start_menu_toggle();
         return;
     }
     if (inside(x, y, DESKTOP_BROWSER_X, desktop_start_y(),
@@ -7045,20 +7079,7 @@ static void mouse_poll(void)
                             desktop_pointer_move(g_cur_x, g_cur_y);
                         }
                     }
-                    if (pressed != g_mouse_left) {
-                        if (pressed) {
-                            login_click(g_cur_x, g_cur_y);
-                        } else if (g_desktop_window_dragging) {
-                            g_desktop_window_dragging = 0;
-                            g_desktop_drag_window = 0;
-                        } else if (g_desktop_pointer_down) {
-                            desktop_pointer_up(g_cur_x, g_cur_y);
-                        } else if (g_keyboard_window_dragging) {
-                            g_keyboard_window_dragging = 0;
-                            desktop_tray_redraw();
-                        }
-                        g_mouse_left = pressed;
-                    }
+                    mouse_left_button_update(pressed);
                     if (right_pressed != g_mouse_right) {
                         if (right_pressed) {
                             desktop_right_click(g_cur_x, g_cur_y);
@@ -7103,6 +7124,7 @@ static char     g_pwd_text[PWD_MAX];    /* 已输入的字符（明文保存） 
 static int      g_pwd_len;
 static int      g_key_shift;            /* 左右 Shift 是否按下 */
 static int      g_key_ext;              /* 上一个字节是 0xE0 扩展前缀 */
+static uint8_t  g_key_meta_state;
 static int      g_key_caps_down;
 static int      g_key_num_down;
 static int      g_key_scroll_down;
@@ -7878,7 +7900,21 @@ static void desktop_keyboard_handle(uint8_t code)
         return;
     }
     if (g_key_ext) {
+        /* Set-1 left/right Windows (Cmd) keys use E0 5B/5C. */
+        uint8_t extended_code = (uint8_t)(code & 0x7F);
+        uint8_t meta_bit = extended_code == 0x5B ? 0x01
+                         : extended_code == 0x5C ? 0x02 : 0;
+
         g_key_ext = 0;
+        if (meta_bit != 0) {
+            if (code & 0x80) {
+                g_key_meta_state &= (uint8_t)~meta_bit;
+            } else if ((g_key_meta_state & meta_bit) == 0) {
+                g_key_meta_state |= meta_bit;
+                desktop_start_menu_toggle();
+            }
+            return;
+        }
         if (code & 0x80) {
             return;
         }
@@ -8126,13 +8162,32 @@ static void keyboard_handle(uint8_t code)
 
 static void mouse_apply_motion(int dx, int dy)
 {
+    int target_x;
+    int target_y;
+
     if (dx == 0 && dy == 0) {
         return;
     }
     if (g_mouse_left && g_keyboard_window_dragging) {
         keyboard_window_drag_by(dx, dy);
-    } else if (g_mouse_left && g_desktop_window_dragging) {
-        desktop_window_drag_by(dx, dy);
+    } else if (g_mouse_left &&
+               (g_desktop_window_drag_pending ||
+                g_desktop_window_dragging)) {
+        target_x = g_cur_x + dx;
+        target_y = g_cur_y + dy;
+        if (g_desktop_window_drag_pending) {
+            int move_x = target_x - g_desktop_window_drag_start_x;
+            int move_y = target_y - g_desktop_window_drag_start_y;
+
+            if (move_x <= -4 || move_x >= 4 ||
+                move_y <= -4 || move_y >= 4) {
+                g_desktop_window_drag_pending = 0;
+                g_desktop_window_dragging = 1;
+                desktop_window_drag_by(move_x, move_y);
+            }
+        } else {
+            desktop_window_drag_by(dx, dy);
+        }
         cursor_move(dx, dy);
     } else {
         cursor_move(dx, dy);
@@ -8403,6 +8458,7 @@ void kmain(uint32_t mb_info_addr)
     g_keyboard_scroll_lock = 0;
     g_key_shift = 0;
     g_key_ext = 0;
+    g_key_meta_state = 0;
     g_key_caps_down = 0;
     g_key_num_down = 0;
     g_key_scroll_down = 0;
