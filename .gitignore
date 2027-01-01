@@ -6,6 +6,7 @@ iso/
 
 lunar/build/_probe_rebuild.iso
 old/os.iso
+/install/build/
 Chat.txt
 error.txt
 *.ani

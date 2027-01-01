@@ -34,7 +34,8 @@ import sys
 # 0. 路径与常量
 # -----------------------------------------------------------------------------
 ROOT = os.path.dirname(os.path.abspath(__file__))
-BUILD_DIR = os.path.join(ROOT, "build")
+BUILD_DIR = os.path.abspath(os.environ.get(
+    "LUNAR_BUILD_DIR", os.path.join(ROOT, "build")))
 
 BOOT_ASM = os.path.join(ROOT, "boot.asm")
 KERNEL_C = os.path.join(ROOT, "kernel.c")

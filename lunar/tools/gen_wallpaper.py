@@ -2,6 +2,7 @@
 """Convert the desktop wallpaper to an embeddable RGB565 asset."""
 
 from pathlib import Path
+import os
 import sys
 
 from PIL import Image
@@ -9,7 +10,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT.parent / "image" / "Wallpaper" / "img0.png"
-BUILD = ROOT / "build"
+BUILD = Path(os.environ.get("LUNAR_BUILD_DIR", str(ROOT / "build"))).resolve()
 PIXELS = BUILD / "wallpaper.rgb565"
 ASSEMBLY = BUILD / "wallpaper_data.asm"
 
