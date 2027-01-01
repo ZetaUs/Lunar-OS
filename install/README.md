@@ -5,6 +5,12 @@ directory and ISO are not used as packaging output.
 
 ## Windows
 
+With GNU Make:
+
+```sh
+make -C install
+```
+
 From the repository root or by double-clicking the batch file:
 
 ```bat
@@ -22,6 +28,14 @@ This builds `install/build/lunar.elf` and prepares
 available on `PATH`, it also creates `install/build/lunar.iso`.
 
 ## Linux
+
+With Make:
+
+```sh
+make -C install
+```
+
+Or:
 
 ```sh
 sh install/build.sh
