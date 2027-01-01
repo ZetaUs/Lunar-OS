@@ -13,20 +13,37 @@ ROOT = INSTALL_DIR.parent
 LUNAR_DIR = ROOT / "lunar"
 OUTPUT_DIR = INSTALL_DIR / "build"
 ISO_ROOT = OUTPUT_DIR / "iso"
+SYSTEM_ISO_ROOT = OUTPUT_DIR / "system-iso"
 ELF_PATH = OUTPUT_DIR / "lunar.elf"
 ISO_PATH = OUTPUT_DIR / "lunar.iso"
+SYSTEM_ISO_PATH = OUTPUT_DIR / "lunar-system.iso"
 
 
-GRUB_CONFIG = """\
-set timeout=0
+GRUB_GRAPHICS = """\
+set timeout=5
 set default=0
 insmod all_video
 insmod gfxterm
 set gfxmode=1920x1080x32,1600x900x32,1366x768x32,1280x720x32,3840x2160x32,4096x2160x32,2560x1440x32,3440x1440x32,3200x1800x32,2880x1800x32,2560x1600x32,1920x1200x32,1680x1050x32,1600x1200x32,1440x900x32,1280x1024x32,1280x800x32,1024x768x32,800x600x32,640x480x32,auto
 set gfxpayload=keep
 terminal_output gfxterm
+"""
 
-menuentry "Lunar 64-bit" {
+SYSTEM_GRUB_CONFIG = GRUB_GRAPHICS + """\
+menuentry "Start Lunar OS" {
+    multiboot2 /boot/lunar.elf
+    set gfxpayload=keep
+}
+"""
+
+INSTALL_GRUB_CONFIG = GRUB_GRAPHICS + """\
+menuentry "Install Lunar OS" {
+    multiboot2 /boot/lunar.elf installer
+    module2 /boot/lunar-system.iso lunar-install-payload
+    set gfxpayload=keep
+}
+
+menuentry "Start Lunar OS without installing" {
     multiboot2 /boot/lunar.elf
     set gfxpayload=keep
 }
@@ -36,6 +53,25 @@ menuentry "Lunar 64-bit" {
 def run(command, env=None):
     print("[package] " + " ".join(str(part) for part in command))
     subprocess.run(command, cwd=str(ROOT), env=env, check=True)
+
+
+def prepare_iso_root(iso_root, config):
+    grub_dir = iso_root / "boot" / "grub"
+    grub_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(str(ELF_PATH), str(iso_root / "boot" / "lunar.elf"))
+    (grub_dir / "grub.cfg").write_text(config, encoding="ascii",
+                                       newline="\n")
+
+
+def verify_boot_modes(iso_path, xorriso):
+    command = [xorriso, "-indev", str(iso_path),
+               "-report_el_torito", "plain"]
+    result = subprocess.run(command, cwd=str(ROOT), stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, universal_newlines=True,
+                            check=True)
+    if "BIOS" not in result.stdout or "UEFI" not in result.stdout:
+        raise RuntimeError("%s does not contain both BIOS and UEFI boot "
+                           "entries" % iso_path)
 
 
 def main():
@@ -56,30 +92,44 @@ def main():
               file=sys.stderr)
         return 1
 
-    grub_dir = ISO_ROOT / "boot" / "grub"
-    grub_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(str(ELF_PATH), str(ISO_ROOT / "boot" / "lunar.elf"))
-    (grub_dir / "grub.cfg").write_text(GRUB_CONFIG, encoding="ascii",
-                                       newline="\n")
+    prepare_iso_root(SYSTEM_ISO_ROOT, SYSTEM_GRUB_CONFIG)
+    prepare_iso_root(ISO_ROOT, INSTALL_GRUB_CONFIG)
 
     grub_mkrescue = os.environ.get("GRUB_MKRESCUE")
     if not grub_mkrescue:
         grub_mkrescue = shutil.which("grub-mkrescue")
     if not grub_mkrescue:
-        print("[package] GRUB ISO tools not found; ELF and ISO staging files "
-              "are ready in %s" % OUTPUT_DIR)
+        print("[package] GRUB ISO tools not found; installer and system ISO "
+              "staging files are in %s, but no ISO was created" % OUTPUT_DIR,
+              file=sys.stderr)
         print("[package] install grub-mkrescue (and xorriso), then rerun "
-              "install/package.py to produce lunar.iso")
-        return 0
+              "install/package.py to produce the installer lunar.iso",
+              file=sys.stderr)
+        return 1
+    xorriso = os.environ.get("XORRISO") or shutil.which("xorriso")
+    if not xorriso:
+        print("[package] xorriso is required to create and verify the ISO",
+              file=sys.stderr)
+        return 1
 
     try:
+        run([grub_mkrescue, "-o", str(SYSTEM_ISO_PATH),
+             str(SYSTEM_ISO_ROOT)], env=env)
+        verify_boot_modes(SYSTEM_ISO_PATH, xorriso)
+        shutil.copy2(str(SYSTEM_ISO_PATH),
+                     str(ISO_ROOT / "boot" / "lunar-system.iso"))
         run([grub_mkrescue, "-o", str(ISO_PATH), str(ISO_ROOT)], env=env)
+        verify_boot_modes(ISO_PATH, xorriso)
     except subprocess.CalledProcessError as error:
-        print("[package] GRUB ISO creation failed (exit %d); ELF asset remains "
+        print("[package] ISO creation failed (exit %d); the built ELF remains "
               "at %s" % (error.returncode, ELF_PATH), file=sys.stderr)
         return error.returncode
+    except RuntimeError as error:
+        print("[package] ISO validation failed: %s" % error, file=sys.stderr)
+        return 1
 
-    print("[package] ISO created: %s" % ISO_PATH)
+    print("[package] system image created: %s" % SYSTEM_ISO_PATH)
+    print("[package] installer ISO created: %s" % ISO_PATH)
     return 0
 
 

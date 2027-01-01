@@ -33,6 +33,9 @@ BOOT_SRC := boot.asm
 KERN_SRC := kernel.c
 NET_SRC := net_e1000.c
 AUDIO_SRC := audio_hda.c
+ATA_SRC := ata.c
+AHCI_SRC := ahci.c
+STORAGE_SRC := storage.c
 LDS      := kernel.ld
 FONT_HEADER := hzk_font.h
 LOGIN_ICON_HEADER := login_icons.h
@@ -45,6 +48,9 @@ BOOT_OBJ := $(BUILD)/boot.o
 KERN_OBJ := $(BUILD)/kernel.o
 NET_OBJ := $(BUILD)/net_e1000.o
 AUDIO_OBJ := $(BUILD)/audio_hda.o
+ATA_OBJ := $(BUILD)/ata.o
+AHCI_OBJ := $(BUILD)/ahci.o
+STORAGE_OBJ := $(BUILD)/storage.o
 WALLPAPER_OBJ := $(BUILD)/wallpaper.o
 
 # 与 build.py 中的 CFLAGS 保持一致：
@@ -89,10 +95,10 @@ else
 all: check
 
 $(ELF): $(BOOT_OBJ) $(KERN_OBJ) $(NET_OBJ) $(AUDIO_OBJ) \
-        $(WALLPAPER_OBJ) $(LDS)
+        $(ATA_OBJ) $(AHCI_OBJ) $(STORAGE_OBJ) $(WALLPAPER_OBJ) $(LDS)
 	@mkdir -p $(BUILD)
 	$(LD) $(LDFLAGS) -o $@ $(BOOT_OBJ) $(KERN_OBJ) $(NET_OBJ) \
-		$(AUDIO_OBJ) $(WALLPAPER_OBJ)
+		$(AUDIO_OBJ) $(ATA_OBJ) $(AHCI_OBJ) $(STORAGE_OBJ) $(WALLPAPER_OBJ)
 
 $(BOOT_OBJ): $(BOOT_SRC)
 	@mkdir -p $(BUILD)
@@ -124,7 +130,8 @@ $(WALLPAPER_BIN): $(WALLPAPER_ASM)
 $(WALLPAPER_OBJ): $(WALLPAPER_ASM) $(WALLPAPER_BIN)
 	$(AS) -f elf64 $(WALLPAPER_ASM) -o $@
 
-$(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER) $(LOGIN_ICON_HEADER) $(NET_HEADER)
+$(KERN_OBJ): $(KERN_SRC) $(FONT_HEADER) $(LOGIN_ICON_HEADER) \
+             $(NET_HEADER) storage.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -133,6 +140,18 @@ $(NET_OBJ): $(NET_SRC) $(NET_HEADER)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(AUDIO_OBJ): $(AUDIO_SRC) $(AUDIO_HEADER)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ATA_OBJ): $(ATA_SRC) ata.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(AHCI_OBJ): $(AHCI_SRC) ahci.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(STORAGE_OBJ): $(STORAGE_SRC) storage.h ata.h ahci.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 

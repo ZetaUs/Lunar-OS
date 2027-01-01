@@ -27,6 +27,7 @@ typedef unsigned long long  size_t;     /* 8 字节，用于长度/偏移 */
 
 #include "net_e1000.h"
 #include "audio_hda.h"
+#include "storage.h"
 
 extern const uint32_t g_wallpaper_width;
 extern const uint32_t g_wallpaper_height;
@@ -212,6 +213,14 @@ typedef struct {
 } mb2_tag_framebuffer;
 
 typedef struct {
+    uint32_t type;              /* 类型 = 3（引导模块） */
+    uint32_t size;
+    uint32_t mod_start;
+    uint32_t mod_end;
+    char command_line[1];
+} mb2_tag_module;
+
+typedef struct {
     uint32_t total_size;        /* 整个信息结构的总字节数 */
     uint32_t reserved;
     /* 其后紧跟标签列表 */
@@ -227,6 +236,21 @@ static int       g_pitch;       /* 每行像素数（= pitch 字节 / 4） */
 static int       g_bpp;         /* 每像素位数（帧缓冲标签原样记录，仅用于显示） */
 static const uint8_t *g_acpi_rsdp;
 static uint32_t g_acpi_rsdp_size;
+static const uint8_t *g_install_image;
+static uint64_t g_install_image_size;
+static int g_installer_mode;
+static int g_installer_state;
+static int g_installer_selected_disk = -1;
+static int g_installer_progress;
+static int g_installer_error;
+static uint8_t g_installer_verify_buffer[64 * 512];
+static uint8_t g_installer_tail_buffer[512];
+
+#define INSTALLER_STATE_SELECT   0
+#define INSTALLER_STATE_CONFIRM  1
+#define INSTALLER_STATE_WRITING  2
+#define INSTALLER_STATE_DONE     3
+#define INSTALLER_STATE_ERROR   4
 static int g_desktop_active;
 static int g_start_menu_open;
 static int g_programs_menu_open;
@@ -1636,6 +1660,7 @@ static void password_box_render(void);
 
 /* 输入模块回调（定义在 10.10，鼠标轮询负责把事件分发进来） */
 static void keyboard_handle(uint8_t code);
+static void installer_keyboard_handle(uint8_t code);
 static void keyboard_led_update(void);
 static void login_click(int x, int y);
 static void login_submit(void);
@@ -8069,6 +8094,10 @@ static void keyboard_handle(uint8_t code)
         desktop_keyboard_handle(code);
         return;
     }
+    if (g_installer_mode) {
+        installer_keyboard_handle(code);
+        return;
+    }
 
     if (code == 0xE0) {             /* 扩展键前缀，下一字节属于扩展键 */
         g_key_ext = 1;
@@ -8197,6 +8226,430 @@ static void mouse_apply_motion(int dx, int dy)
     }
 }
 
+static int installer_button_bounds(int button, int *x, int *y,
+                                   int *width, int *height)
+{
+    int button_width = button == 0 ? 220 : 250;
+    int button_gap = 18;
+    int pair_width = button_width * 2 + button_gap;
+
+    *width = button_width;
+    *height = 52;
+    *y = g_height - 102;
+    if (g_installer_state == INSTALLER_STATE_CONFIRM) {
+        *x = g_width / 2 - pair_width / 2 +
+             button * (button_width + button_gap);
+    } else {
+        *x = g_width / 2 - button_width / 2;
+    }
+    return 1;
+}
+
+static void installer_number_text(unsigned long long value, char *text,
+                                  int capacity)
+{
+    char reversed[24];
+    int count = 0;
+    int i;
+
+    if (capacity <= 0) {
+        return;
+    }
+    do {
+        reversed[count++] = (char)('0' + value % 10ULL);
+        value /= 10ULL;
+    } while (value > 0 && count < (int)sizeof(reversed));
+    for (i = 0; i < count && i + 1 < capacity; ++i) {
+        text[i] = reversed[count - i - 1];
+    }
+    text[i] = 0;
+}
+
+static void installer_draw(void)
+{
+    int panel_x = 40;
+    int panel_y = 32;
+    int panel_w = g_width - 80;
+    int panel_h = g_height - 64;
+    int button_x, button_y, button_w, button_h;
+    int disk_count = storage_disk_count();
+    int visible_rows = (panel_h - 218) / 58;
+    int i;
+
+    if (panel_w < 320) {
+        panel_x = 8;
+        panel_w = g_width - 16;
+    }
+    if (visible_rows < 1) {
+        visible_rows = 1;
+    }
+    fill_rect(0, 0, g_width, g_height, RGB(236, 240, 247));
+    fill_round_rect(panel_x, panel_y, panel_w, panel_h, 24,
+                    RGB(255, 255, 255));
+    draw_round_rect(panel_x, panel_y, panel_w, panel_h, 24,
+                    RGB(201, 210, 224));
+    draw_string_center("Lunar OS Installer", g_width / 2,
+                       panel_y + 34, RGB(33, 42, 57), 34);
+
+    if (g_installer_state == INSTALLER_STATE_SELECT) {
+        draw_string_center("Select a disk for installation",
+                           g_width / 2, panel_y + 90,
+                           RGB(83, 96, 116), 20);
+        if (g_install_image == 0 || g_install_image_size == 0) {
+            draw_string_center("Installer payload is missing",
+                               g_width / 2, panel_y + 160,
+                               RGB(190, 55, 60), 20);
+        } else if (disk_count == 0) {
+            draw_string_center("No supported IDE or AHCI disk found",
+                               g_width / 2, panel_y + 160,
+                               RGB(190, 55, 60), 20);
+        }
+        for (i = 0; i < disk_count && i < visible_rows; ++i) {
+            char name[48];
+            char size_text[24];
+            unsigned long long sectors = 0;
+            int row_y = panel_y + 142 + i * 58;
+            int row_x = panel_x + 24;
+            int row_w = panel_w - 48;
+
+            storage_disk_info(i, name, sizeof(name), &sectors);
+            installer_number_text(sectors, size_text, sizeof(size_text));
+            fill_round_rect(row_x, row_y, row_w, 48, 10,
+                            i == g_installer_selected_disk
+                            ? RGB(219, 235, 255) : RGB(244, 246, 249));
+            if (i == g_installer_selected_disk) {
+                draw_round_rect(row_x, row_y, row_w, 48, 10,
+                                RGB(55, 129, 219));
+            }
+            draw_string(name, row_x + 18, row_y + 13,
+                        RGB(38, 48, 64), 19);
+            draw_string(size_text, row_x + row_w - 210, row_y + 13,
+                        RGB(93, 105, 123), 18);
+            draw_string("sectors", row_x + row_w - 130, row_y + 13,
+                        RGB(93, 105, 123), 18);
+        }
+        draw_string_center("The selected disk will be erased after confirmation.",
+                           g_width / 2, g_height - 150,
+                           RGB(151, 77, 57), 17);
+        installer_button_bounds(0, &button_x, &button_y,
+                                &button_w, &button_h);
+        fill_round_rect(button_x, button_y, button_w, button_h, 14,
+                        g_installer_selected_disk >= 0 &&
+                        g_install_image_size > 0
+                        ? RGB(48, 126, 220) : RGB(170, 179, 191));
+        draw_string_center("Continue", button_x + button_w / 2,
+                           button_y + 15, RGB(255, 255, 255), 20);
+    } else if (g_installer_state == INSTALLER_STATE_CONFIRM) {
+        char name[48];
+        unsigned long long sectors = 0;
+
+        storage_disk_info(g_installer_selected_disk, name, sizeof(name),
+                          &sectors);
+        draw_string_center("Confirm full-disk installation",
+                           g_width / 2, panel_y + 130,
+                           RGB(40, 50, 67), 26);
+        draw_string_center(name, g_width / 2, panel_y + 190,
+                           RGB(44, 104, 183), 24);
+        draw_string_center("ALL DATA ON THIS DISK WILL BE ERASED",
+                           g_width / 2, panel_y + 260,
+                           RGB(195, 53, 57), 22);
+        draw_string_center("Press Install only if this is the intended disk.",
+                           g_width / 2, panel_y + 310,
+                           RGB(92, 102, 119), 18);
+        installer_button_bounds(0, &button_x, &button_y,
+                                &button_w, &button_h);
+        fill_round_rect(button_x, button_y, button_w, button_h, 14,
+                        RGB(196, 53, 60));
+        draw_string_center("Install and erase", button_x + button_w / 2,
+                           button_y + 15, RGB(255, 255, 255), 18);
+        installer_button_bounds(1, &button_x, &button_y,
+                                &button_w, &button_h);
+        fill_round_rect(button_x, button_y, button_w, button_h, 14,
+                        RGB(226, 231, 238));
+        draw_string_center("Cancel", button_x + button_w / 2,
+                           button_y + 15, RGB(48, 59, 76), 18);
+    } else if (g_installer_state == INSTALLER_STATE_WRITING) {
+        int bar_x = panel_x + 48;
+        int bar_y = panel_y + panel_h / 2;
+        int bar_w = panel_w - 96;
+        int fill_w = bar_w * g_installer_progress / 100;
+
+        draw_string_center("Writing and verifying the system image",
+                           g_width / 2, bar_y - 60,
+                           RGB(51, 65, 87), 23);
+        fill_round_rect(bar_x, bar_y, bar_w, 20, 10,
+                        RGB(222, 228, 237));
+        if (fill_w > 0) {
+            fill_round_rect(bar_x, bar_y, fill_w, 20, 10,
+                            RGB(48, 126, 220));
+        }
+        {
+            char percent[8];
+            installer_number_text((unsigned long long)g_installer_progress,
+                                  percent, sizeof(percent));
+            draw_string_center(percent, g_width / 2, bar_y + 38,
+                               RGB(72, 86, 106), 18);
+        }
+    } else if (g_installer_state == INSTALLER_STATE_DONE) {
+        draw_string_center("Installation completed",
+                           g_width / 2, panel_y + 200,
+                           RGB(36, 132, 82), 28);
+        draw_string_center("Remove the installer media, then reboot.",
+                           g_width / 2, panel_y + 260,
+                           RGB(80, 94, 112), 19);
+        installer_button_bounds(0, &button_x, &button_y,
+                                &button_w, &button_h);
+        fill_round_rect(button_x, button_y, button_w, button_h, 14,
+                        RGB(48, 126, 220));
+        draw_string_center("Reboot", button_x + button_w / 2,
+                           button_y + 15, RGB(255, 255, 255), 20);
+    } else {
+        draw_string_center("Installation failed",
+                           g_width / 2, panel_y + 180,
+                           RGB(190, 55, 60), 28);
+        draw_string_center(g_installer_error == 1
+                           ? "The selected disk is too small"
+                           : "Disk write or verification failed",
+                           g_width / 2, panel_y + 240,
+                           RGB(83, 96, 116), 19);
+        installer_button_bounds(0, &button_x, &button_y,
+                                &button_w, &button_h);
+        fill_round_rect(button_x, button_y, button_w, button_h, 14,
+                        RGB(226, 231, 238));
+        draw_string_center("Back", button_x + button_w / 2,
+                           button_y + 15, RGB(48, 59, 76), 20);
+    }
+}
+
+static int installer_write_selected_disk(void)
+{
+    unsigned long long disk_sectors;
+    unsigned long long image_sectors;
+    unsigned long long full_sectors;
+    unsigned int remainder;
+    unsigned long long lba;
+    char disk_name[48];
+    int result = 0;
+
+    if (g_install_image == 0 || g_install_image_size == 0 ||
+        g_installer_selected_disk < 0 ||
+        storage_disk_info(g_installer_selected_disk, disk_name,
+                          sizeof(disk_name), &disk_sectors) != 0) {
+        return -1;
+    }
+    image_sectors = (g_install_image_size + 511ULL) / 512ULL;
+    if (image_sectors > disk_sectors) {
+        g_installer_error = 1;
+        return -1;
+    }
+
+    full_sectors = g_install_image_size / 512ULL;
+    remainder = (unsigned int)(g_install_image_size % 512ULL);
+    g_installer_progress = 0;
+    g_installer_state = INSTALLER_STATE_WRITING;
+    installer_draw();
+
+    for (lba = 0; lba < full_sectors; lba += 64ULL) {
+        unsigned int count = (unsigned int)(full_sectors - lba);
+        unsigned int bytes;
+        unsigned int i;
+
+        if (count > 64) {
+            count = 64;
+        }
+        bytes = count * 512u;
+        result = storage_write_sectors(
+            g_installer_selected_disk, lba, count,
+            g_install_image + lba * 512ULL);
+        if (result != 0) {
+            return result;
+        }
+        result = storage_read_sectors(g_installer_selected_disk, lba, count,
+                                      g_installer_verify_buffer);
+        if (result != 0) {
+            return result;
+        }
+        for (i = 0; i < bytes; ++i) {
+            if (g_installer_verify_buffer[i] !=
+                g_install_image[lba * 512ULL + i]) {
+                return -2;
+            }
+        }
+        g_installer_progress =
+            (int)(((lba + count) * 100ULL) / image_sectors);
+        installer_draw();
+    }
+
+    if (remainder != 0) {
+        unsigned int i;
+
+        for (i = 0; i < 512; ++i) {
+            g_installer_tail_buffer[i] = 0;
+        }
+        for (i = 0; i < remainder; ++i) {
+            g_installer_tail_buffer[i] =
+                g_install_image[full_sectors * 512ULL + i];
+        }
+        result = storage_write_sectors(g_installer_selected_disk,
+                                       full_sectors, 1,
+                                       g_installer_tail_buffer);
+        if (result != 0) {
+            return result;
+        }
+        result = storage_read_sectors(g_installer_selected_disk,
+                                      full_sectors, 1,
+                                      g_installer_verify_buffer);
+        if (result != 0) {
+            return result;
+        }
+        for (i = 0; i < 512; ++i) {
+            if (g_installer_verify_buffer[i] !=
+                g_installer_tail_buffer[i]) {
+                return -2;
+            }
+        }
+    }
+    return storage_flush(g_installer_selected_disk);
+}
+
+static void installer_click(int x, int y)
+{
+    int button_x, button_y, button_w, button_h;
+    int index;
+    int panel_y = 32;
+    int row_y = panel_y + 142;
+    int row_h = 58;
+    int visible_rows = (g_height - 64 - 218) / row_h;
+
+    if (visible_rows < 1) {
+        visible_rows = 1;
+    }
+    if (g_installer_state == INSTALLER_STATE_SELECT) {
+        for (index = 0; index < storage_disk_count() &&
+                        index < visible_rows; ++index) {
+            int row_x = g_width < 400 ? 32 : 64;
+            int row_w = g_width - row_x * 2;
+
+            if (inside(x, y, row_x, row_y + index * row_h,
+                       row_w, 48)) {
+                g_installer_selected_disk = index;
+                installer_draw();
+                return;
+            }
+        }
+        installer_button_bounds(0, &button_x, &button_y,
+                                &button_w, &button_h);
+        if (g_installer_selected_disk >= 0 &&
+            g_install_image_size > 0 &&
+            inside(x, y, button_x, button_y, button_w, button_h)) {
+            g_installer_state = INSTALLER_STATE_CONFIRM;
+            installer_draw();
+        }
+        return;
+    }
+    if (g_installer_state == INSTALLER_STATE_CONFIRM) {
+        installer_button_bounds(0, &button_x, &button_y,
+                                &button_w, &button_h);
+        if (inside(x, y, button_x, button_y, button_w, button_h)) {
+            cursor_suspend();
+            g_installer_error = 0;
+            if (installer_write_selected_disk() == 0) {
+                g_installer_state = INSTALLER_STATE_DONE;
+            } else {
+                g_installer_state = INSTALLER_STATE_ERROR;
+                if (g_installer_error == 0) {
+                    g_installer_error = 2;
+                }
+            }
+            installer_draw();
+            cursor_resume();
+            return;
+        }
+        installer_button_bounds(1, &button_x, &button_y,
+                                &button_w, &button_h);
+        if (inside(x, y, button_x, button_y, button_w, button_h)) {
+            g_installer_state = INSTALLER_STATE_SELECT;
+            installer_draw();
+        }
+        return;
+    }
+    if (g_installer_state == INSTALLER_STATE_DONE) {
+        installer_button_bounds(0, &button_x, &button_y,
+                                &button_w, &button_h);
+        if (inside(x, y, button_x, button_y, button_w, button_h)) {
+            system_restart();
+        }
+        return;
+    }
+    if (g_installer_state == INSTALLER_STATE_ERROR) {
+        installer_button_bounds(0, &button_x, &button_y,
+                                &button_w, &button_h);
+        if (inside(x, y, button_x, button_y, button_w, button_h)) {
+            g_installer_state = INSTALLER_STATE_SELECT;
+            g_installer_error = 0;
+            installer_draw();
+        }
+    }
+}
+
+static void installer_keyboard_handle(uint8_t code)
+{
+    int count = storage_disk_count();
+
+    if (code == 0xE0) {
+        g_key_ext = 1;
+        return;
+    }
+    if (g_key_ext) {
+        g_key_ext = 0;
+        if (code & 0x80) {
+            return;
+        }
+        if (g_installer_state == INSTALLER_STATE_SELECT && count > 0) {
+            if (code == 0x48) {
+                if (g_installer_selected_disk <= 0) {
+                    g_installer_selected_disk = count - 1;
+                } else {
+                    --g_installer_selected_disk;
+                }
+                installer_draw();
+            } else if (code == 0x50) {
+                g_installer_selected_disk =
+                    (g_installer_selected_disk + 1) % count;
+                installer_draw();
+            }
+        }
+        return;
+    }
+    if (code & 0x80) {
+        return;
+    }
+    if (code == 0x01) {
+        if (g_installer_state == INSTALLER_STATE_CONFIRM ||
+            g_installer_state == INSTALLER_STATE_ERROR) {
+            g_installer_state = INSTALLER_STATE_SELECT;
+            g_installer_error = 0;
+            installer_draw();
+        }
+    } else if (code == 0x1C) {
+        if (g_installer_state == INSTALLER_STATE_SELECT) {
+            if (g_installer_selected_disk < 0 && count > 0) {
+                g_installer_selected_disk = 0;
+                installer_draw();
+            } else if (g_installer_selected_disk >= 0) {
+                g_installer_state = INSTALLER_STATE_CONFIRM;
+                installer_draw();
+            }
+        } else if (g_installer_state == INSTALLER_STATE_CONFIRM) {
+            int x, y, width, height;
+            installer_button_bounds(0, &x, &y, &width, &height);
+            installer_click(x + width / 2, y + height / 2);
+        } else if (g_installer_state == INSTALLER_STATE_DONE) {
+            system_restart();
+        }
+    }
+}
+
 /* 10.10.9 鼠标点击分发
  *         点在密码框 -> 取得焦点；点在按钮 -> 提交；点在其余空白处 -> 失去焦点。
  *         按钮不触发 blur 是有意为之：登录按钮代表「提交当前输入」，
@@ -8207,6 +8660,11 @@ static void login_click(int x, int y)
     int action;
     int control;
     int key_index;
+
+    if (g_installer_mode) {
+        installer_click(x, y);
+        return;
+    }
 
     if (g_keyboard_window_visible && !g_keyboard_window_minimized) {
         control = keyboard_window_control_at(x, y);
@@ -8359,6 +8817,19 @@ static void input_blink_tick(void)
     cursor_resume();
 }
 
+static int installer_command_line(const char *command_line)
+{
+    static const char keyword[] = "installer";
+    int i;
+
+    for (i = 0; keyword[i] != 0; ++i) {
+        if (command_line[i] != keyword[i]) {
+            return 0;
+        }
+    }
+    return command_line[i] == 0 || command_line[i] == ' ';
+}
+
 /* -----------------------------------------------------------------------------
  * 11. 内核主函数
  *     参数 = Multiboot2 信息结构物理地址（由 boot.asm 传入）
@@ -8391,7 +8862,20 @@ void kmain(uint32_t mb_info_addr)
     /* 11.1 遍历 Multiboot2 标签，寻找帧缓冲与 ACPI RSDP 信息 */
     tag = (mb2_tag *)((uint8_t *)info + 8);
     for (offset = 8; offset < info->total_size; ) {
-        if (tag->type == 8) {
+        if (tag->type == 1 && tag->size > 8) {
+            const char *command_line = (const char *)tag + 8;
+            if (installer_command_line(command_line)) {
+                g_installer_mode = 1;
+            }
+        } else if (tag->type == 3 && tag->size >= 16) {
+            mb2_tag_module *module = (mb2_tag_module *)tag;
+            if (module->mod_end > module->mod_start) {
+                g_install_image =
+                    (const uint8_t *)(size_t)module->mod_start;
+                g_install_image_size =
+                    (uint64_t)(module->mod_end - module->mod_start);
+            }
+        } else if (tag->type == 8) {
             mb2_tag_framebuffer *fb = (mb2_tag_framebuffer *)tag;
 
             g_fb     = (uint32_t *)(size_t)fb->framebuffer_addr;
@@ -8463,6 +8947,26 @@ void kmain(uint32_t mb_info_addr)
     g_key_num_down = 0;
     g_key_scroll_down = 0;
     g_keyboard_underlay_valid = 0;
+
+    serial_puts("[lunar] storage devices detected: ");
+    serial_putu((uint64_t)storage_init());
+    serial_puts("\r\n");
+
+    if (g_installer_mode) {
+        g_installer_state = INSTALLER_STATE_SELECT;
+        installer_draw();
+        if (ps2_init()) {
+            serial_puts("[lunar] installer PS/2 mouse ready\r\n");
+        }
+        if (vmmouse_init()) {
+            serial_puts("[lunar] installer VMware mouse enabled\r\n");
+        }
+        keyboard_led_update();
+        cursor_place(g_width / 2, g_height / 2);
+        for (;;) {
+            mouse_poll();
+        }
+    }
 
     /* 11.3 渲染启动加载界面（静态部分 + 加载圈首帧） */
     draw_loading_screen();

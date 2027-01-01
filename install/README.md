@@ -1,7 +1,14 @@
-# Lunar packaging
+# Lunar installer image
 
+`lunar.iso` is the installer ISO. It boots a disk-selection screen, asks for a
+second confirmation, then erases the selected disk and writes the bootable
+Lunar system image. `lunar-system.iso` is the image embedded in the installer.
 Build artifacts are written to `install/build/`; the existing `lunar/build/`
 directory and ISO are not used as packaging output.
+
+The first installer release supports legacy IDE/ATA and AHCI SATA disks.
+NVMe and virtio/SCSI support are not included yet. An unsupported disk is not
+written.
 
 ## Windows
 
@@ -23,9 +30,11 @@ Equivalent command:
 python install\package.py
 ```
 
-This builds `install/build/lunar.elf` and prepares
-`install/build/iso/boot/grub/grub.cfg`. If `grub-mkrescue` and `xorriso` are
-available on `PATH`, it also creates `install/build/lunar.iso`.
+This builds the kernel and prepares GRUB staging files. If `grub-mkrescue`,
+the BIOS/UEFI GRUB modules, and `xorriso` are available, it creates
+`install/build/lunar-system.iso` and the installer `install/build/lunar.iso`.
+The installer requires a separate explicit confirmation before erasing the
+selected disk.
 
 ## Linux
 

@@ -41,6 +41,9 @@ BOOT_ASM = os.path.join(ROOT, "boot.asm")
 KERNEL_C = os.path.join(ROOT, "kernel.c")
 NETWORK_C = os.path.join(ROOT, "net_e1000.c")
 AUDIO_C = os.path.join(ROOT, "audio_hda.c")
+ATA_C = os.path.join(ROOT, "ata.c")
+AHCI_C = os.path.join(ROOT, "ahci.c")
+STORAGE_C = os.path.join(ROOT, "storage.c")
 LINKER_SCRIPT = os.path.join(ROOT, "kernel.ld")
 FONT_GENERATOR = os.path.join(ROOT, "tools", "gen_hzk_font.py")
 LOGIN_ICON_GENERATOR = os.path.join(ROOT, "tools", "gen_login_icons.py")
@@ -50,6 +53,9 @@ BOOT_OBJ = os.path.join(BUILD_DIR, "boot.o")
 KERNEL_OBJ = os.path.join(BUILD_DIR, "kernel.o")
 NETWORK_OBJ = os.path.join(BUILD_DIR, "net_e1000.o")
 AUDIO_OBJ = os.path.join(BUILD_DIR, "audio_hda.o")
+ATA_OBJ = os.path.join(BUILD_DIR, "ata.o")
+AHCI_OBJ = os.path.join(BUILD_DIR, "ahci.o")
+STORAGE_OBJ = os.path.join(BUILD_DIR, "storage.o")
 WALLPAPER_ASM = os.path.join(BUILD_DIR, "wallpaper_data.asm")
 WALLPAPER_OBJ = os.path.join(BUILD_DIR, "wallpaper.o")
 PE_IMAGE = os.path.join(BUILD_DIR, "lunar.pe")
@@ -348,6 +354,9 @@ def build_linux():
     run([gcc] + CFLAGS + [KERNEL_C, "-o", KERNEL_OBJ])
     run([gcc] + CFLAGS + [NETWORK_C, "-o", NETWORK_OBJ])
     run([gcc] + CFLAGS + [AUDIO_C, "-o", AUDIO_OBJ])
+    run([gcc] + CFLAGS + [ATA_C, "-o", ATA_OBJ])
+    run([gcc] + CFLAGS + [AHCI_C, "-o", AHCI_OBJ])
+    run([gcc] + CFLAGS + [STORAGE_C, "-o", STORAGE_OBJ])
 
     # -z max-page-size=0x1000 必须显式指定：
     #   Ubuntu 的 ld 默认 max-page-size 为 2MB，会把第一个 PT_LOAD 的文件偏移
@@ -355,7 +364,8 @@ def build_linux():
     #   32768 字节的限制，导致 GRUB 报 "no multiboot header found"。
     run([ld, "-m", "elf_x86_64", "-z", "max-page-size=0x1000",
          "-T", LINKER_SCRIPT, "-o", OUT_ELF,
-         BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ, WALLPAPER_OBJ])
+         BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ,
+         ATA_OBJ, AHCI_OBJ, STORAGE_OBJ, WALLPAPER_OBJ])
 
     data = open(OUT_ELF, "rb").read()
     log("原生 ELF64 生成完成: %s" % OUT_ELF)
@@ -410,11 +420,15 @@ def build_windows():
     run([gcc] + CFLAGS + [KERNEL_C, "-o", KERNEL_OBJ], env=env)
     run([gcc] + CFLAGS + [NETWORK_C, "-o", NETWORK_OBJ], env=env)
     run([gcc] + CFLAGS + [AUDIO_C, "-o", AUDIO_OBJ], env=env)
+    run([gcc] + CFLAGS + [ATA_C, "-o", ATA_OBJ], env=env)
+    run([gcc] + CFLAGS + [AHCI_C, "-o", AHCI_OBJ], env=env)
+    run([gcc] + CFLAGS + [STORAGE_C, "-o", STORAGE_OBJ], env=env)
 
     # ld 只能产出 PE；--image-base 0x0 让段地址直接等于 kernel.ld 里的绝对地址
     run([ld, "-m", "i386pep", "--image-base", "0x0", "-T", LINKER_SCRIPT,
          "-e", "_start", "-o", PE_IMAGE,
-         BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ, WALLPAPER_OBJ])
+         BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ,
+         ATA_OBJ, AHCI_OBJ, STORAGE_OBJ, WALLPAPER_OBJ])
 
     # 取扁平镜像：各段按虚拟地址顺序拼接，.bss 无文件内容（由 ELF 的 p_memsz 兜底）
     run([objcopy, "-O", "binary", PE_IMAGE, FLAT_BIN])
@@ -438,7 +452,8 @@ def build_windows():
 # 6. 入口
 # -----------------------------------------------------------------------------
 def clean():
-    for path in (BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ, WALLPAPER_OBJ,
+    for path in (BOOT_OBJ, KERNEL_OBJ, NETWORK_OBJ, AUDIO_OBJ, ATA_OBJ,
+                 AHCI_OBJ, STORAGE_OBJ, WALLPAPER_OBJ,
                  WALLPAPER_ASM,
                  os.path.join(BUILD_DIR, "wallpaper.rgb565"),
                  PE_IMAGE, FLAT_BIN, OUT_ELF):

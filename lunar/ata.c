@@ -155,7 +155,6 @@ int ata_detect(int drive, unsigned long long *sectors_out)
     unsigned short identify[256];
     unsigned long long sectors;
     unsigned char status;
-    int i;
 
     ata_select(drive, 0);
     ata_outb(ATA_IO_BASE + ATA_REG_SECCOUNT, 0);
