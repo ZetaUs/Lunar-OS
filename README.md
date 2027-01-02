@@ -17,4 +17,4 @@ This project contains various directories and files related to different aspects
 Please refer to individual directory and file documentation for specific usage instructions.
 
 ## Download
-[Download OS ISO](lunar/build/lunar.iso)
+[Download OS ISO](install/build/lunar.iso)
