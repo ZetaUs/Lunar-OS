@@ -8265,6 +8265,48 @@ static void installer_number_text(unsigned long long value, char *text,
     text[i] = 0;
 }
 
+static int g_installer_drawn_progress = -1;
+
+static void installer_draw_progress(void)
+{
+    int panel_x = 40;
+    int panel_y = 32;
+    int panel_w = g_width - 80;
+    int panel_h = g_height - 64;
+    int bar_x;
+    int bar_y;
+    int bar_w;
+    int fill_w;
+    char percent[8];
+
+    if (g_installer_progress == g_installer_drawn_progress) {
+        return;
+    }
+    g_installer_drawn_progress = g_installer_progress;
+
+    if (panel_w < 320) {
+        panel_x = 8;
+        panel_w = g_width - 16;
+    }
+    bar_x = panel_x + 48;
+    bar_y = panel_y + panel_h / 2;
+    bar_w = panel_w - 96;
+    fill_w = bar_w * g_installer_progress / 100;
+
+    fill_round_rect(bar_x, bar_y, bar_w, 20, 10,
+                    RGB(222, 228, 237));
+    if (fill_w > 0) {
+        fill_round_rect(bar_x, bar_y, fill_w, 20, 10,
+                        RGB(48, 126, 220));
+    }
+
+    fill_rect(g_width / 2 - 60, bar_y + 34, 120, 26, RGB(255, 255, 255));
+    installer_number_text((unsigned long long)g_installer_progress,
+                          percent, sizeof(percent));
+    draw_string_center(percent, g_width / 2, bar_y + 38,
+                       RGB(72, 86, 106), 18);
+}
+
 static void installer_draw(void)
 {
     int panel_x = 40;
@@ -8369,27 +8411,12 @@ static void installer_draw(void)
         draw_string_center("Cancel", button_x + button_w / 2,
                            button_y + 15, RGB(48, 59, 76), 18);
     } else if (g_installer_state == INSTALLER_STATE_WRITING) {
-        int bar_x = panel_x + 48;
         int bar_y = panel_y + panel_h / 2;
-        int bar_w = panel_w - 96;
-        int fill_w = bar_w * g_installer_progress / 100;
 
         draw_string_center("Writing and verifying the system image",
                            g_width / 2, bar_y - 60,
                            RGB(51, 65, 87), 23);
-        fill_round_rect(bar_x, bar_y, bar_w, 20, 10,
-                        RGB(222, 228, 237));
-        if (fill_w > 0) {
-            fill_round_rect(bar_x, bar_y, fill_w, 20, 10,
-                            RGB(48, 126, 220));
-        }
-        {
-            char percent[8];
-            installer_number_text((unsigned long long)g_installer_progress,
-                                  percent, sizeof(percent));
-            draw_string_center(percent, g_width / 2, bar_y + 38,
-                               RGB(72, 86, 106), 18);
-        }
+        installer_draw_progress();
     } else if (g_installer_state == INSTALLER_STATE_DONE) {
         draw_string_center("Installation completed",
                            g_width / 2, panel_y + 200,
@@ -8455,6 +8482,7 @@ static int installer_write_selected_disk(void)
     full_sectors = g_install_image_size / 512ULL;
     remainder = (unsigned int)(g_install_image_size % 512ULL);
     g_installer_progress = 0;
+    g_installer_drawn_progress = -1;
     g_installer_state = INSTALLER_STATE_WRITING;
     installer_draw();
 
@@ -8504,7 +8532,7 @@ static int installer_write_selected_disk(void)
         }
         g_installer_progress =
             (int)(((lba + count) * 100ULL) / image_sectors);
-        installer_draw();
+        installer_draw_progress();
     }
 
     if (remainder != 0) {
