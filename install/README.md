@@ -1,8 +1,14 @@
 # Lunar installer image
 
 `lunar.iso` is the installer ISO. It boots a disk-selection screen, asks for a
-second confirmation, then erases the selected disk and writes the bootable
-Lunar system image. `lunar-system.iso` is the image embedded in the installer.
+second confirmation, then writes the bootable Lunar system image to the
+selected disk. It replaces the disk's leading sectors; it does not securely
+erase sectors beyond the image. `lunar-system.iso` is the image embedded in
+the installer.
+
+Booting `lunar-system.iso` directly starts Lunar from the optical media; it
+does not install the system. To install, boot `lunar.iso` and choose
+**Install Lunar OS**.
 Build artifacts are written to `install/build/`; the existing `lunar/build/`
 directory and ISO are not used as packaging output.
 
@@ -33,7 +39,7 @@ python install\package.py
 This builds the kernel and prepares GRUB staging files. If `grub-mkrescue`,
 the BIOS/UEFI GRUB modules, and `xorriso` are available, it creates
 `install/build/lunar-system.iso` and the installer `install/build/lunar.iso`.
-The installer requires a separate explicit confirmation before erasing the
+The installer requires a separate explicit confirmation before writing the
 selected disk.
 
 ## Linux

@@ -8328,7 +8328,7 @@ static void installer_draw(void)
             draw_string("sectors", row_x + row_w - 130, row_y + 13,
                         RGB(93, 105, 123), 18);
         }
-        draw_string_center("The selected disk will be erased after confirmation.",
+        draw_string_center("The Lunar image overwrites the disk's leading sectors.",
                            g_width / 2, g_height - 150,
                            RGB(151, 77, 57), 17);
         installer_button_bounds(0, &button_x, &button_y,
@@ -8345,22 +8345,22 @@ static void installer_draw(void)
 
         storage_disk_info(g_installer_selected_disk, name, sizeof(name),
                           &sectors);
-        draw_string_center("Confirm full-disk installation",
+        draw_string_center("Confirm installation",
                            g_width / 2, panel_y + 130,
                            RGB(40, 50, 67), 26);
         draw_string_center(name, g_width / 2, panel_y + 190,
                            RGB(44, 104, 183), 24);
-        draw_string_center("ALL DATA ON THIS DISK WILL BE ERASED",
+        draw_string_center("Disk boot data and the image area will be overwritten.",
                            g_width / 2, panel_y + 260,
                            RGB(195, 53, 57), 22);
-        draw_string_center("Press Install only if this is the intended disk.",
+        draw_string_center("Other sectors are not securely erased.",
                            g_width / 2, panel_y + 310,
                            RGB(92, 102, 119), 18);
         installer_button_bounds(0, &button_x, &button_y,
                                 &button_w, &button_h);
         fill_round_rect(button_x, button_y, button_w, button_h, 14,
                         RGB(196, 53, 60));
-        draw_string_center("Install and erase", button_x + button_w / 2,
+        draw_string_center("Install Lunar", button_x + button_w / 2,
                            button_y + 15, RGB(255, 255, 255), 18);
         installer_button_bounds(1, &button_x, &button_y,
                                 &button_w, &button_h);
@@ -8948,11 +8948,10 @@ void kmain(uint32_t mb_info_addr)
     g_key_scroll_down = 0;
     g_keyboard_underlay_valid = 0;
 
-    serial_puts("[lunar] storage devices detected: ");
-    serial_putu((uint64_t)storage_init());
-    serial_puts("\r\n");
-
     if (g_installer_mode) {
+        serial_puts("[lunar] storage devices detected: ");
+        serial_putu((uint64_t)storage_init());
+        serial_puts("\r\n");
         g_installer_state = INSTALLER_STATE_SELECT;
         installer_draw();
         if (ps2_init()) {

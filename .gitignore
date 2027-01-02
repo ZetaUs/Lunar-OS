@@ -6,7 +6,15 @@ iso/
 
 lunar/build/_probe_rebuild.iso
 old/os.iso
-/install/build/
+/install/build/*.o
+/install/build/*.bin
+/install/build/*.elf
+/install/build/*.asm
+/install/build/*.rgb565
+/install/build/iso/
+/install/build/lunar-system.iso/
+/install/build/system-iso/
+to.txt
 Chat.txt
 error.txt
 *.pe

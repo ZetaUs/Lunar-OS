@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 INSTALL_DIR = Path(__file__).resolve().parent
@@ -68,7 +69,12 @@ def verify_boot_modes(iso_path, xorriso):
                "-report_el_torito", "plain"]
     result = subprocess.run(command, cwd=str(ROOT), stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, universal_newlines=True,
-                            check=True)
+                            check=False)
+    if result.returncode != 0:
+        detail = result.stdout[-2000:].strip()
+        raise RuntimeError("xorriso boot report exited %d for %s%s"
+                           % (result.returncode, iso_path,
+                              ": " + detail if detail else ""))
     if "BIOS" not in result.stdout or "UEFI" not in result.stdout:
         raise RuntimeError("%s does not contain both BIOS and UEFI boot "
                            "entries" % iso_path)
@@ -113,13 +119,20 @@ def main():
         return 1
 
     try:
-        run([grub_mkrescue, "-o", str(SYSTEM_ISO_PATH),
-             str(SYSTEM_ISO_ROOT)], env=env)
-        verify_boot_modes(SYSTEM_ISO_PATH, xorriso)
-        shutil.copy2(str(SYSTEM_ISO_PATH),
-                     str(ISO_ROOT / "boot" / "lunar-system.iso"))
-        run([grub_mkrescue, "-o", str(ISO_PATH), str(ISO_ROOT)], env=env)
-        verify_boot_modes(ISO_PATH, xorriso)
+        with tempfile.TemporaryDirectory(prefix="lunar-iso-") as temp_dir:
+            temp_system_iso = Path(temp_dir) / "lunar-system.iso"
+            temp_installer_iso = Path(temp_dir) / "lunar-installer.iso"
+            run([grub_mkrescue, "-o", str(temp_system_iso),
+                 str(SYSTEM_ISO_ROOT)], env=env)
+            verify_boot_modes(temp_system_iso, xorriso)
+            shutil.copy2(str(temp_system_iso), str(SYSTEM_ISO_PATH))
+            shutil.copy2(str(temp_system_iso),
+                         str(ISO_ROOT / "boot" / "lunar-system.iso"))
+
+            run([grub_mkrescue, "-o", str(temp_installer_iso),
+                 str(ISO_ROOT)], env=env)
+            verify_boot_modes(temp_installer_iso, xorriso)
+            shutil.copy2(str(temp_installer_iso), str(ISO_PATH))
     except subprocess.CalledProcessError as error:
         print("[package] ISO creation failed (exit %d); the built ELF remains "
               "at %s" % (error.returncode, ELF_PATH), file=sys.stderr)

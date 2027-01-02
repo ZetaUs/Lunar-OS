@@ -74,9 +74,9 @@ static inline unsigned short ata_inw(unsigned short port)
 static inline void ata_insw(unsigned short port, void *buffer,
                             unsigned int words)
 {
-    __asm__ __volatile__("rep insw"
-                         : "+D"(port), "+S"(buffer), "+c"(words)
-                         :
+    __asm__ __volatile__("cld; rep insw"
+                         : "+D"(buffer), "+c"(words)
+                         : "d"(port)
                          : "memory");
 }
 
@@ -84,9 +84,9 @@ static inline void ata_insw(unsigned short port, void *buffer,
 static inline void ata_outsw(unsigned short port, const void *buffer,
                              unsigned int words)
 {
-    __asm__ __volatile__("rep outsw"
-                         : "+D"(port), "+S"(buffer), "+c"(words)
-                         :
+    __asm__ __volatile__("cld; rep outsw"
+                         : "+S"(buffer), "+c"(words)
+                         : "d"(port)
                          : "memory");
 }
 
@@ -138,7 +138,7 @@ static int ata_wait_drq(unsigned int timeout)
 /* 选中驱动器：bit4 区分主/从，bit6 置 1 使用 LBA 寻址 */
 static void ata_select(int drive, unsigned int lba_high)
 {
-    unsigned char value = (unsigned char)(0xA0 | ((drive & 1) << 4)
+    unsigned char value = (unsigned char)(0xE0 | ((drive & 1) << 4)
                                           | (lba_high & 0x0F));
 
     ata_outb(ATA_IO_BASE + ATA_REG_DRIVE, value);
