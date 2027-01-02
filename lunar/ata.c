@@ -157,6 +157,9 @@ int ata_detect(int drive, unsigned long long *sectors_out)
     unsigned char status;
 
     ata_select(drive, 0);
+    if (ata_wait_not_busy(ATA_POLL_TIMEOUT) != 0) {
+        return 0;
+    }
     ata_outb(ATA_IO_BASE + ATA_REG_SECCOUNT, 0);
     ata_outb(ATA_IO_BASE + ATA_REG_LBA0, 0);
     ata_outb(ATA_IO_BASE + ATA_REG_LBA1, 0);
@@ -230,6 +233,9 @@ int ata_write_sectors(int drive, unsigned long long lba,
     }
 
     ata_select(drive, (unsigned int)(lba >> 24));
+    if (ata_wait_not_busy(ATA_POLL_TIMEOUT) != 0) {
+        return -1;
+    }
     ata_outb(ATA_IO_BASE + ATA_REG_SECCOUNT, (unsigned char)(chunk & 0xFF));
     ata_outb(ATA_IO_BASE + ATA_REG_LBA0, (unsigned char)(lba & 0xFF));
     ata_outb(ATA_IO_BASE + ATA_REG_LBA1, (unsigned char)((lba >> 8) & 0xFF));
@@ -246,6 +252,9 @@ int ata_write_sectors(int drive, unsigned long long lba,
         ata_delay_400ns();
     }
 
+    if (ata_wait_not_busy(ATA_POLL_TIMEOUT) != 0) {
+        return -2;
+    }
     if (ata_inb(ATA_IO_BASE + ATA_REG_STATUS) & (ATA_SR_ERR | ATA_SR_DF)) {
         return -3;                      /* 写盘过程中设备报错 */
     }
@@ -271,6 +280,9 @@ int ata_read_sectors(int drive, unsigned long long lba,
     }
 
     ata_select(drive, (unsigned int)(lba >> 24));
+    if (ata_wait_not_busy(ATA_POLL_TIMEOUT) != 0) {
+        return -1;
+    }
     ata_outb(ATA_IO_BASE + ATA_REG_SECCOUNT, (unsigned char)(count & 0xFF));
     ata_outb(ATA_IO_BASE + ATA_REG_LBA0, (unsigned char)(lba & 0xFF));
     ata_outb(ATA_IO_BASE + ATA_REG_LBA1, (unsigned char)((lba >> 8) & 0xFF));
@@ -287,6 +299,9 @@ int ata_read_sectors(int drive, unsigned long long lba,
         ata_delay_400ns();
     }
 
+    if (ata_wait_not_busy(ATA_POLL_TIMEOUT) != 0) {
+        return -2;
+    }
     if (ata_inb(ATA_IO_BASE + ATA_REG_STATUS) & (ATA_SR_ERR | ATA_SR_DF)) {
         return -3;
     }
@@ -299,6 +314,9 @@ int ata_read_sectors(int drive, unsigned long long lba,
 int ata_flush(int drive)
 {
     ata_select(drive, 0);
+    if (ata_wait_not_busy(ATA_POLL_TIMEOUT) != 0) {
+        return -1;
+    }
     ata_outb(ATA_IO_BASE + ATA_REG_COMMAND, ATA_CMD_FLUSH);
     ata_delay_400ns();
 

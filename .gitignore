@@ -4,7 +4,7 @@ _probe/
 .vscode/
 iso/
 
-lunar/build/_probe_rebuild.iso
+lunar/build/*.iso
 old/os.iso
 /install/build/*.o
 /install/build/*.bin
@@ -12,7 +12,7 @@ old/os.iso
 /install/build/*.asm
 /install/build/*.rgb565
 /install/build/iso/
-/install/build/lunar-system.iso/
+/install/build/lunar-system.iso
 /install/build/system-iso/
 to.txt
 Chat.txt

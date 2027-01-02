@@ -8409,7 +8409,15 @@ static void installer_draw(void)
                            RGB(190, 55, 60), 28);
         draw_string_center(g_installer_error == 1
                            ? "The selected disk is too small"
-                           : "Disk write or verification failed",
+                           : g_installer_error == 2
+                           ? "Disk write command failed"
+                           : g_installer_error == 3
+                           ? "Disk readback command failed"
+                           : g_installer_error == 4
+                           ? "Written data did not match"
+                           : g_installer_error == 5
+                           ? "Disk cache flush failed"
+                           : "Installer image or disk selection is invalid",
                            g_width / 2, panel_y + 240,
                            RGB(83, 96, 116), 19);
         installer_button_bounds(0, &button_x, &button_y,
@@ -8435,6 +8443,7 @@ static int installer_write_selected_disk(void)
         g_installer_selected_disk < 0 ||
         storage_disk_info(g_installer_selected_disk, disk_name,
                           sizeof(disk_name), &disk_sectors) != 0) {
+        g_installer_error = 6;
         return -1;
     }
     image_sectors = (g_install_image_size + 511ULL) / 512ULL;
@@ -8462,16 +8471,34 @@ static int installer_write_selected_disk(void)
             g_installer_selected_disk, lba, count,
             g_install_image + lba * 512ULL);
         if (result != 0) {
+            g_installer_error = 2;
+            serial_puts("[lunar] installer write failed at LBA ");
+            serial_putu((uint64_t)lba);
+            serial_puts(", code ");
+            serial_putu((uint64_t)(result < 0 ? -result : result));
+            serial_puts("\r\n");
             return result;
         }
         result = storage_read_sectors(g_installer_selected_disk, lba, count,
                                       g_installer_verify_buffer);
         if (result != 0) {
+            g_installer_error = 3;
+            serial_puts("[lunar] installer readback failed at LBA ");
+            serial_putu((uint64_t)lba);
+            serial_puts(", code ");
+            serial_putu((uint64_t)(result < 0 ? -result : result));
+            serial_puts("\r\n");
             return result;
         }
         for (i = 0; i < bytes; ++i) {
             if (g_installer_verify_buffer[i] !=
                 g_install_image[lba * 512ULL + i]) {
+                g_installer_error = 4;
+                serial_puts("[lunar] installer verify mismatch at LBA ");
+                serial_putu((uint64_t)lba);
+                serial_puts(", byte ");
+                serial_putu((uint64_t)i);
+                serial_puts("\r\n");
                 return -2;
             }
         }
@@ -8494,22 +8521,39 @@ static int installer_write_selected_disk(void)
                                        full_sectors, 1,
                                        g_installer_tail_buffer);
         if (result != 0) {
+            g_installer_error = 2;
+            serial_puts("[lunar] installer tail write failed at LBA ");
+            serial_putu((uint64_t)full_sectors);
+            serial_puts("\r\n");
             return result;
         }
         result = storage_read_sectors(g_installer_selected_disk,
                                       full_sectors, 1,
                                       g_installer_verify_buffer);
         if (result != 0) {
+            g_installer_error = 3;
+            serial_puts("[lunar] installer tail readback failed at LBA ");
+            serial_putu((uint64_t)full_sectors);
+            serial_puts("\r\n");
             return result;
         }
         for (i = 0; i < 512; ++i) {
             if (g_installer_verify_buffer[i] !=
                 g_installer_tail_buffer[i]) {
+                g_installer_error = 4;
+                serial_puts("[lunar] installer tail verify mismatch at LBA ");
+                serial_putu((uint64_t)full_sectors);
+                serial_puts("\r\n");
                 return -2;
             }
         }
     }
-    return storage_flush(g_installer_selected_disk);
+    result = storage_flush(g_installer_selected_disk);
+    if (result != 0) {
+        g_installer_error = 5;
+        serial_puts("[lunar] installer disk cache flush failed\r\n");
+    }
+    return result;
 }
 
 static void installer_click(int x, int y)
